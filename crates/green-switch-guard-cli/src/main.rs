@@ -183,7 +183,14 @@ fn cmd_diff(backup_path: &std::path::Path, as_json: bool) -> ExitCode {
 
     let baseline = match store.read_verified() {
         Ok(Some(b)) => b,
-        Ok(None) => current.clone(),
+        Ok(None) => {
+            // Standart kullanıcı olarak çalışırken root yardımcının aldığı yedeği de salt okunur kontrol et
+            let sys_store = AtomicSnapshotStore::new(AtomicSnapshotStore::system_backup_path());
+            match sys_store.read_verified() {
+                Ok(Some(b)) => b,
+                _ => current.clone(),
+            }
+        }
         Err(err) => {
             eprintln!("Hata: {}", err.user_message_tr());
             eprintln!("Teknik ayrıntı: {err}");

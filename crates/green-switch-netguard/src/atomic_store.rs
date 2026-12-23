@@ -76,7 +76,8 @@ impl AtomicSnapshotStore {
         self.backup_path.exists()
     }
 
-    /// Yedeği `0o600` izinle geçici dosyaya yazar, `fsync` eder ve atomik `rename` ile yerine koyar.
+    /// Yedeği `0o644` izinle (gizli veri içermez; yetkisiz UI'ın "Neler Değişti?" okuması için)
+    /// geçici dosyaya yazar, `fsync` eder ve atomik `rename` ile yerine koyar.
     pub fn write_atomic(
         &self,
         snapshot: &NetworkBaselineSnapshot,
@@ -102,7 +103,7 @@ impl AtomicSnapshotStore {
             let mut opts = OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             #[cfg(unix)]
-            opts.mode(0o600);
+            opts.mode(0o644);
 
             let mut file = opts.open(&tmp_path)?;
             file.write_all(&encoded)?;
@@ -138,24 +139,35 @@ impl AtomicSnapshotStore {
         Ok(Some(snapshot))
     }
 
-    /// Yedeği (ve varsa yarım kalmış `.tmp` dosyalarını) temizler.
+    /// Sistem seviyesindeki yardımcı yedek yolu (salt okunur UI fark okuması için).
+    pub fn system_backup_path() -> PathBuf {
+        PathBuf::from("/Library/Application Support/tr.yesilanahtar/baseline.json")
+    }
+
+    /// Yedeği (ve varsa yarım kalmış `.tmp` dosyalarını) temizler; üst klasör `tr.yesilanahtar`
+    /// tamamen boşaldıysa boş klasörü de silerek sıfır kalıntı bırakır.
     pub fn remove_if_exists(&self) -> Result<bool, NetGuardError> {
         let mut removed_any = false;
         if self.backup_path.exists() {
             fs::remove_file(&self.backup_path)?;
             removed_any = true;
         }
-        if let Some(parent) = self.backup_path.parent()
-            && let Ok(entries) = fs::read_dir(parent)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if let Some(s) = name.to_str()
-                    && s.starts_with(".baseline.json.tmp.")
-                    && fs::remove_file(entry.path()).is_ok()
-                {
-                    removed_any = true;
+        if let Some(parent) = self.backup_path.parent() {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(s) = name.to_str()
+                        && s.starts_with(".baseline.json.tmp.")
+                        && fs::remove_file(entry.path()).is_ok()
+                    {
+                        removed_any = true;
+                    }
                 }
+            }
+            if parent.file_name().and_then(|n| n.to_str()) == Some(crate::APP_IDENTIFIER)
+                && fs::remove_dir(parent).is_ok()
+            {
+                removed_any = true;
             }
         }
         Ok(removed_any)
@@ -228,10 +240,9 @@ mod tests {
 
     #[test]
     fn atomic_store_writes_verifies_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs_atomic_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir()
+            .join(format!("gs_atomic_test_{}", std::process::id()))
+            .join(crate::APP_IDENTIFIER);
         let path = dir.join("baseline.json");
         let store = AtomicSnapshotStore::new(path.clone());
         let snap = sample_snapshot();
@@ -246,7 +257,10 @@ mod tests {
         let removed = store.remove_if_exists();
         assert_eq!(removed.ok(), Some(true));
         assert!(!store.exists());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!dir.exists(), "Boş tr.yesilanahtar klasörü de temizlenmeli");
+        if let Some(parent) = dir.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
     }
 
     #[test]
