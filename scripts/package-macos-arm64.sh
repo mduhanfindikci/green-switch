@@ -88,7 +88,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <key>NSHumanReadableCopyright</key>
   <string>Copyright (c) 2026 Muhammet Duhan Fındıkcı (MIT License)</string>
 </dict>
+</plist>
 EOF
+
+plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 
 echo "==> [4/6] Applying code signature..."
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
