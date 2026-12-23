@@ -1,4 +1,4 @@
-use green_switch_helper::{DEFAULT_SOCKET_PATH, HelperClient, HelperRequest, HelperResponse};
+use green_switch_helper::{DEFAULT_SOCKET_PATH, HelperClient};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -26,7 +26,7 @@ pub fn locate_helper_binary() -> Result<PathBuf, String> {
 
     // 4. Kurulu sistem yolu (varsa)
     candidates.push(PathBuf::from(
-        "/Library/PrivilegedHelperTools/tr.yesilanahtar.helper",
+        "/Library/PrivilegedHelperTools/com.greenswitch.app.helper",
     ));
 
     for path in candidates {
@@ -43,71 +43,90 @@ pub fn locate_helper_binary() -> Result<PathBuf, String> {
 
 /// Yardımcı servis zaten ayaktaysa `Ok(())` döner; değilse standart macOS Touch ID / şifre
 /// penceresiyle minimal `green-switch-helper` sürecini yalnızca bu kullanıcıya özel başlatır.
-pub async fn ensure_helper_running(client: &HelperClient) -> Result<(), String> {
-    if matches!(
-        client.send(&HelperRequest::Ping).await,
-        Ok(HelperResponse::Pong { .. })
-    ) {
+pub async fn ensure_helper_running(client: &HelperClient, lang: &str) -> Result<(), String> {
+    if client.ping().await {
         return Ok(());
     }
 
     let helper_bin = locate_helper_binary()?;
     let uid = current_user_uid()?;
     let ui_pid = std::process::id();
+    let lang_owned = lang.to_string();
 
-    launch_helper_via_macos_auth(&helper_bin, DEFAULT_SOCKET_PATH, uid, ui_pid)?;
+    tokio::task::spawn_blocking(move || {
+        launch_helper_via_macos_auth(&helper_bin, DEFAULT_SOCKET_PATH, uid, ui_pid, &lang_owned)
+    })
+    .await
+    .map_err(|err| format!("Auth task error: {err}"))??;
 
-    // Yardımcının soketi açmasını bekle (en fazla 6 saniye)
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if matches!(
-            client.send(&HelperRequest::Ping).await,
-            Ok(HelperResponse::Pong { .. })
-        ) {
+    // Yardımcının soketi açmasını bekle (en fazla ~5 sn, ilk kontrol 60 ms)
+    for attempt in 0..32 {
+        let wait_ms = if attempt == 0 { 60 } else { 150 };
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        if client.ping().await {
             return Ok(());
         }
     }
 
-    Err("Yardımcı servis başlatıldı ancak yanıt vermedi. Tekrar deneyin.".to_string())
+    if lang == "en" {
+        Err("Helper started but did not respond in time. Please try again.".to_string())
+    } else {
+        Err("Yardımcı servis başlatıldı ancak yanıt vermedi. Tekrar deneyin.".to_string())
+    }
 }
 
 /// Yalnızca sabit ve doğrulanmış `green-switch-helper` ikilisini macOS yönetici onayıyla başlatır.
-/// Dışarıdan kullanıcı girdisi kabul edilmez; stdout/stderr `/dev/null`'a yönlendirilir (0 disk logu).
+/// Apple TN2065 gereği `</dev/null >/dev/null 2>&1 &` tüm akışları kapatır: `osascript` asla takılmaz,
+/// diske 0 bayt log yazılır.
 fn launch_helper_via_macos_auth(
     helper_bin: &Path,
     socket_path: &str,
     allowed_uid: u32,
     parent_pid: u32,
+    lang: &str,
 ) -> Result<(), String> {
     let bin_str = helper_bin
         .to_str()
-        .ok_or_else(|| "Yardımcı yolu geçerli UTF-8 değil".to_string())?;
+        .ok_or_else(|| "Helper path is not valid UTF-8".to_string())?;
 
-    // Tek tırnak kaçışlı shell komutu — boşluk içeren proje yollarında (`green switch`) tam güvenli!
     let shell_cmd = format!(
-        "nohup {} --socket {} --allowed-uid {} --parent-pid {} >/dev/null 2>&1 &",
+        "nohup {} --socket {} --allowed-uid {} --parent-pid {} </dev/null >/dev/null 2>&1 &",
         shell_single_quote(bin_str),
         shell_single_quote(socket_path),
         allowed_uid,
         parent_pid
     );
 
+    let prompt_text = if lang == "en" {
+        "Green Switch wants to open a temporary split-routing interface for your selected door."
+    } else {
+        "Green Switch, yalnızca seçili kapı için geçici sanal ağ arayüzü açmak istiyor."
+    };
+
     let apple_script = format!(
-        "do shell script \"{}\" with administrator privileges with prompt \"Yeşil Anahtar, yalnızca seçili kapı için geçici sanal ağ arayüzü açmak istiyor.\"",
-        escape_applescript_string(&shell_cmd)
+        "do shell script \"{}\" with administrator privileges with prompt \"{}\"",
+        escape_applescript_string(&shell_cmd),
+        escape_applescript_string(prompt_text)
     );
 
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", &apple_script])
+        .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|err| format!("macOS yetki penceresi açılamadı: {err}"))?;
+        .map_err(|err| format!("Could not open macOS authorization dialog: {err}"))?;
 
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("user canceled") {
-            Err("Yönetici izni iptal edildi. Ağ ayarlarınıza dokunulmadı.".to_string())
+            if lang == "en" {
+                Err("Administrator permission was canceled. Your network settings were not changed.".to_string())
+            } else {
+                Err("Yönetici izni iptal edildi. Ağ ayarlarınıza dokunulmadı.".to_string())
+            }
+        } else if lang == "en" {
+            Err(format!("Administrator approval failed: {stderr}"))
         } else {
             Err(format!("Yönetici onayı alınamadı: {stderr}"))
         }

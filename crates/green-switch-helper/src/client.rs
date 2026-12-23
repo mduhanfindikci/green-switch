@@ -5,7 +5,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
-const IPC_TIMEOUT: Duration = Duration::from_secs(15);
+const IPC_TIMEOUT: Duration = Duration::from_secs(12);
+const PING_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Yardımcı istemci hataları.
 #[derive(Debug)]
@@ -50,6 +51,14 @@ impl HelperClient {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Yardımcı servisin o an yanıt verip vermediğini hızlı (800 ms) kontrol eder.
+    pub async fn ping(&self) -> bool {
+        matches!(
+            timeout(PING_TIMEOUT, self.send_inner(&HelperRequest::Ping)).await,
+            Ok(Ok(HelperResponse::Pong { .. }))
+        )
     }
 
     /// Tek bir tipli istek gönderip yanıtını okur.

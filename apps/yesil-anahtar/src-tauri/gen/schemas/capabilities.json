@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Yeşil Anahtar en az yetkili (least-privilege) arayüz izinleri","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Least-privilege window permissions for Green Switch","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-start-dragging","core:window:allow-hide","core:window:allow-show","core:window:allow-set-focus","core:window:allow-close"]}}

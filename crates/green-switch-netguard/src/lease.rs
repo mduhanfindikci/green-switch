@@ -1,4 +1,4 @@
-use crate::RESOLVER_MANAGED_MARKER;
+use crate::{LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER};
 use crate::atomic_store::AtomicSnapshotStore;
 use crate::error::NetGuardError;
 use crate::snapshot::{NetworkBaselineSnapshot, capture_network_baseline, read_scutil_dns_text};
@@ -276,7 +276,9 @@ pub fn cleanup_managed_resolver_files(resolver_dir: &Path) -> Result<Vec<String>
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if content.contains(RESOLVER_MANAGED_MARKER) {
+        if content.contains(RESOLVER_MANAGED_MARKER)
+            || content.contains(LEGACY_RESOLVER_MANAGED_MARKER)
+        {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 fs::remove_file(&path)?;
                 removed.push(name.to_string());

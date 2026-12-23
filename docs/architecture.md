@@ -1,39 +1,52 @@
-# Aşama 1 — Mimari Tasarım, Kapı Veri Modeli ve Taşıma Karşılaştırması
+# Architecture Overview
 
-Bu belge, Yeşil Anahtar'ın kod yazılmadan önce onaylanan temel mimari kararlarını ve güvenlik sınırlarını kalıcı olarak belgeler.
+This document records the core architectural design of Green Switch for macOS Apple Silicon (`aarch64-apple-darwin`).
 
-## 1. Kapı (Profil) Veri Modeli
+## 1. Door (Profile) Data Model
 
-Kullanıcı arayüzü ile ağ motoru iki ayrı veri yapısıyla ayrılır:
+User settings and network profile definitions are strictly separated:
 
-- `UserDoorPreference`: Kullanıcının değiştirebildiği tek ayar kümesidir (`door_id`, `enabled`, `only_when_app_running`). Teknik ağ terimi içermez.
-- `DoorProfile`: Derleme zamanında ikili dosyanın içine salt okunur olarak gömülen, açık kaynaklı ve denetlenebilir kapı tanımıdır. İlk profil `discord` (Yazı ve Ses) olarak tanımlanır.
-- Uygulama algılama (`only_when_app_running`) macOS `NSWorkspace` uygulama açılış/kapanış bildirimleriyle çalışır; Erişilebilirlik, Ekran Kaydı veya Tam Disk Erişimi istemez.
+- `UserPreferences` / `UserDoorPreference`: The minimal user-controlled state (`language`, `door_id`, `enabled`, `only_when_app_running`). No technical jargon (DNS, ports, SNI, CIDR, or routing rules) is exposed to the user.
+- `DoorProfile`: Built-in, read-only, open-source profile compiled directly into the binary (MVP: `discord` — Text & Voice). No remote rules or scripts are ever downloaded.
+- **Permissionless App Detection:** `only_when_app_running` checks running macOS bundle IDs (`com.hnc.Discord`, `com.hnc.DiscordPTB`, `com.hnc.DiscordCanary`) via `/usr/bin/lsappinfo list` without requiring Accessibility, Screen Recording, or Input Monitoring permissions.
 
-## 2. Katman Bazlı Salt Okunur Teşhis Motoru
+## 2. Layered Read-Only Diagnostic Engine
 
-Teşhis aracı sisteme tek bir ayar bile yazmadan 4 katmanı izole biçimde ölçer:
+`green-switch-core` isolates censorship layers without modifying any system setting or writing disk logs:
 
-1. **Katman 0 — Kontrol Grubu:** Genel internet sağlığını ölçer (internet kesintisini ISS engeli sanmayı önler).
-2. **Katman 1 — DNS İzolasyonu:** Sistem DNS (`mDNSResponder`), düz UDP/53 (`1.1.1.1:53`) ve doğrudan IP üzerinden şifreli DoH (`1.1.1.1:443` / `9.9.9.9:443`) yanıtlarını karşılaştırır. DNS zehirlenmesini ve şeffaf UDP/53 müdahalesini ayırt eder.
-3. **Katman 2 — TCP & TLS/SNI (DPI) İzolasyonu:** Katman 1'de DoH ile alınan **gerçek IP**'yi kullanır. Sırasıyla (2a) saf TCP `SYN/ACK`, (2b) standart TLS `ClientHello`, (2c) salt okunur yerel `TCP Segment Split` ve `RFC 8446 TLS Record Fragmentation` problarını çalıştırır. Tüm TLS problarında sunucu sertifikası macOS kök deposuyla doğrulanır (sıfır MITM).
-4. **Katman 3 — UDP / Ses İzolasyonu:** Saf Rust RFC 5389 STUN Binding paketi, ses sinyalleşme TLS kontrolü ve isteğe bağlı canlı Discord ses sunucusuna 74 baytlık Discord Voice IP Discovery paketi ile UDP erişilebilirliğini ölçer.
+1. **Layer 0 — Baseline Control:** Verifies general internet health via neutral unblocked targets.
+2. **Layer 1 — DNS Isolation:** Compares System DNS (`mDNSResponder`), plain UDP/53 (`1.1.1.1:53`), and direct IP-literal encrypted DoH (`1.1.1.1:443` / `9.9.9.9:443` / `8.8.8.8:443`) to detect DNS poisoning and transparent UDP/53 interception.
+3. **Layer 2 — TCP & TLS/SNI (DPI) Isolation:** Uses real DoH-resolved IPs directly to separate hard IP blocking from active SNI DPI (`TCP RST` / timeout), and probes read-only RFC 8446 TLS record fragmentation and TCP segmentation while verifying genuine server certificates against macOS's native trust store.
+4. **Layer 3 — UDP / STUN & Voice Signaling:** Sends pure-Rust RFC 5389 STUN Binding requests, checks voice signaling TLS endpoints, and supports optional 74-byte Discord Voice IP Discovery probes.
 
-## 3. Seçilen macOS Taşıma Mimarisi (Aşama 3–4 Hedefi)
+## 3. Selected macOS Split-Routing Architecture
 
-**Hibrit B: Ephemeral `SCDynamicStore` Split-DNS + RFC 2544 (`198.18.0.0/15`) `utun` + Yetki Ayrıştırılmış Minimal Yardımcı (`green-switch-helper`)**
+**Hybrid In-Tunnel Split-DNS + RFC 2544 (`198.18.0.0/15`) Fake-IP `utun` + Privilege-Separated Helper**
 
-- **Ücretli Apple Developer Hesabı Gerektirmez:** `Network Extension` (`.systemextension`) ve özel Apple entitlement onayı gerektirmez; bireysel geliştirici yerel derleme ile ücretsiz geliştirebilir, ileride isterse standart Developer ID + Notarization ekleyebilir.
-- **En Katı Split-Routing:** `utun` arayüzüne yalnızca kamusal internette kullanılmayan `198.18.0.0/15` aralığı yönlendirilir. Ephemeral Split-DNS yalnızca aktif kapı alan adlarını bu aralığa eşler. Bankalar, e-Devlet, oyunlar ve paylaşımlı CDN siteleri dahil başka hiçbir trafik `utun`'a girmez.
-- **Çökme / Yeniden Başlatma Garantisi:** `utun` FD'si kapandığında çekirdek arayüzü ve rotayı anında siler; `SCDynamicStoreAddTemporaryValue` geçici DNS kaydı süreç bitiminde `configd` tarafından anında temizlenir. (Aşama 3'te macOS 26.7.4 ve Electron üzerinde doğrulanacak; gerekirse atomik yedekli `/etc/resolver` + boot-cleanup fallback hazır tutulacaktır.)
-- **Kalıntısız Tek Tıkla Silme:** Sistem Ayarları → VPN veya System Extensions altında SIP korumalı kalıntı bırakmaz.
+- **Why not `Network Extension` (`NEPacketTunnelProvider`)?**
+  - Requires a paid \$99/year Apple Developer account plus special Apple Developer ID System Extension approval, Xcode Swift/Obj-C appex packaging, displays as a "VPN" in System Settings, and leaves SIP-protected System Extension metadata that complicates zero-residue uninstall.
+- **How Green Switch achieves strict split-routing & guaranteed recovery:**
+  - Opens an ephemeral kernel `utunN` (`198.18.0.1 <-> 198.18.0.2`) and routes **only** non-public RFC 2544 `198.18.0.0/15` to it.
+  - Registers a RAM-only `SCDynamicStoreAddTemporaryValue` Split-DNS entry (`SupplementalMatchDomains` strictly for active door domains) pointing to in-tunnel `198.18.0.2:53`.
+  - Handles DNS directly inside the tunnel (resolving via direct IP DoH, returning `NODATA` for `AAAA`/`HTTPS` so Safari/Chrome don't bypass Fake-IPv4, `REFUSED` for any non-profile domain, 5-second client TTL).
+  - Bridges TCP via `smoltcp` (`0BSD`) + 256 KiB buffers + batched `kqueue` `utun` reads and applies RFC 8446 2-byte TLS record fragmentation on the first `ClientHello` (including full gathering of ~1.8 KiB Post-Quantum `X25519MLKEM768` ClientHellos) with **zero TLS decryption**.
+  - Voice Opus UDP flows directly over `en0`/`en1` with 0 ms overhead when ISP UDP is open; hostname-targeted Fake-IP UDP is transparently relayed via `UdpNatBridge`.
+  - On normal quit, `panic`, `SIGKILL` (`kill -9`), or reboot, the kernel destroys `utunN` + its route and `configd` destroys the temporary `SCDynamicStore` DNS key automatically.
 
-## 4. Kalıntısız Kaldırma Envanteri (Aşama 3 & 5 Hedefi)
+## 4. Zero-Residue Uninstall Inventory
 
-Uygulama Mac'te yalnızca şu sabit yolları kullanabilir ve "Tamamen Kaldır" bunların tamamını eksiksiz temizler:
+Green Switch tracks and cleans every path it (or macOS WebKit/AppKit on its behalf) can ever touch, followed by a headless post-exit sweeper that removes any WebKit cache flushed during window shutdown:
 
-- Uygulama paketi (`/Applications/YesilAnahtar.app` veya kurulu yol)
-- `/Library/LaunchDaemons/tr.yesilanahtar.helper.plist` ve yardımcı yürütülebilir dosya (kurulduysa)
-- `~/Library/Application Support/tr.yesilanahtar/`
-- `~/Library/Preferences/tr.yesilanahtar.plist`
-- `~/Library/Caches/tr.yesilanahtar/`
+- `/Applications/GreenSwitch.app` (optional checkbox)
+- `/Library/LaunchDaemons/com.greenswitch.app.helper.plist` (if installed)
+- `/Library/PrivilegedHelperTools/com.greenswitch.app.helper` (if installed)
+- `/var/run/com.greenswitch.app.helper.sock`
+- `/Library/Application Support/com.greenswitch.app/`
+- `~/Library/Application Support/com.greenswitch.app/`
+- `~/Library/Preferences/com.greenswitch.app.plist`
+- `~/Library/Caches/com.greenswitch.app/`
+- `~/Library/WebKit/com.greenswitch.app/`
+- `~/Library/HTTPStorages/com.greenswitch.app/`
+- `~/Library/Saved Application State/com.greenswitch.app.savedState/`
+- `~/Library/Logs/com.greenswitch.app/`
+- Plus automatic legacy cleanup of earlier `tr.yesilanahtar` prototype paths if present.

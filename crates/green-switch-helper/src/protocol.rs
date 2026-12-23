@@ -3,7 +3,7 @@ use green_switch_netguard::{LeaseStatus, RestoreReport, UninstallExecutionReport
 use serde::{Deserialize, Serialize};
 
 /// Yardımcının dinlediği sabit yerel Unix domain socket yolu.
-pub const DEFAULT_SOCKET_PATH: &str = "/var/run/tr.yesilanahtar.helper.sock";
+pub const DEFAULT_SOCKET_PATH: &str = "/var/run/com.greenswitch.app.helper.sock";
 
 /// Tek bir IPC satırı için azami boyut (64 KiB — bellek taşması koruması).
 pub const MAX_IPC_LINE_BYTES: usize = 65_536;

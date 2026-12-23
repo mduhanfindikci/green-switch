@@ -162,7 +162,7 @@ fn run_watcher_loop(
         release: None,
         copy_description: None,
     };
-    let name = CFString::new("tr.yesilanahtar.netwatch");
+    let name = CFString::new("com.greenswitch.netwatch");
     // SAFETY: Geçerli `sc_ctx` ve `name` ile bildirim oturumu oluşturulur.
     let sc_store: SCDynamicStoreRef = unsafe {
         SCDynamicStoreCreate(

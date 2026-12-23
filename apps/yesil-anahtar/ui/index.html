@@ -3,25 +3,30 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Yeşil Anahtar</title>
+  <title>Green Switch</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Üst macOS sürükleme başlığı -->
-    <header class="topbar" data-tauri-drag-region>
-      <div class="brand" data-tauri-drag-region>
+    <!-- Draggable macOS top bar -->
+    <header id="topbar" class="topbar" data-tauri-drag-region="deep">
+      <div class="brand">
         <span id="status-dot" class="status-dot dot-gray" aria-hidden="true"></span>
-        <span class="brand-name" data-tauri-drag-region>Yeşil Anahtar</span>
+        <span class="brand-name">Green Switch</span>
       </div>
-      <button id="btn-quit" class="icon-btn" title="Yeşil Anahtar'dan Çık" aria-label="Çıkış">
-        Çıkış
-      </button>
+
+      <div class="topbar-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button id="lang-tr" class="lang-btn active" type="button" data-lang="tr">TR</button>
+          <button id="lang-en" class="lang-btn" type="button" data-lang="en">EN</button>
+        </div>
+        <button id="btn-quit" class="icon-btn" type="button">Çıkış</button>
+      </div>
     </header>
 
-    <!-- ANA PANEL (Maksimum 3 Katman) -->
+    <!-- MAIN PANEL (Max 3 Layers, Compact & Balanced) -->
     <main id="view-main" class="view active">
-      <!-- KATMAN 1: Büyük Tek Anahtar ve Sade Durum -->
+      <!-- LAYER 1: Big Single Switch & Plain Status -->
       <section class="hero-card" aria-live="polite">
         <button id="master-btn" class="master-switch state-gray" type="button" aria-pressed="false">
           <span class="switch-ring">
@@ -35,12 +40,11 @@
           <span id="master-btn-label" class="switch-label">Aç</span>
         </button>
 
-        <h1 id="status-headline" class="status-headline">Yeşil Anahtar kapalı.</h1>
+        <h1 id="status-headline" class="status-headline">Green Switch kapalı.</h1>
         <p id="status-subtext" class="status-subtext">
           Tüm bağlantılarınız normal yolundan akıyor.
         </p>
 
-        <!-- Korkutmayan Hata Şeridi + Tek Tık Geri Yükleme -->
         <div id="error-banner" class="error-banner hidden" role="alert">
           <p id="error-text" class="error-text"></p>
           <button id="btn-restore-inline" class="btn-restore" type="button">
@@ -49,34 +53,30 @@
         </div>
       </section>
 
-      <!-- KATMAN 2: Sade Kapı / Profil Listesi -->
-      <section class="doors-section" aria-label="Kapı Listesi">
+      <!-- LAYER 2: Simple Door Selector -->
+      <section class="doors-section" aria-label="Doors">
         <div class="section-header">
-          <span class="section-title">Kapılar</span>
-          <span class="trust-pill" title="Hiçbir şifre veya mesaj içeriği okunmaz">
-            Sıfır VPN · Sıfır Kök Sertifika
-          </span>
+          <span id="lbl-doors-title" class="section-title">Kapılar</span>
+          <span id="lbl-trust-pill" class="trust-pill">Sıfır VPN · Sıfır Kök Sertifika</span>
         </div>
 
-        <div id="doors-list" class="doors-list">
-          <!-- JS tarafından gömülü kapı profilleriyle doldurulur -->
-        </div>
+        <div id="doors-list" class="doors-list"></div>
       </section>
 
-      <!-- KATMAN 3: Güven & Kontrol Çubuğu -->
-      <footer class="control-bar" aria-label="Güven ve Kontrol">
+      <!-- LAYER 3: Trust & Control Bar -->
+      <footer class="control-bar" aria-label="Controls">
         <button id="btn-test" class="control-btn" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
           </svg>
-          <span>Bağlantıyı Test Et</span>
+          <span id="lbl-btn-test">Bağlantıyı Test Et</span>
         </button>
 
         <button id="btn-diff" class="control-btn" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
           </svg>
-          <span>Neler Değişti?</span>
+          <span id="lbl-btn-diff">Neler Değişti?</span>
         </button>
 
         <button id="btn-uninstall" class="control-btn danger-subtle" type="button">
@@ -86,36 +86,36 @@
             <path d="M10 11v6"></path>
             <path d="M14 11v6"></path>
           </svg>
-          <span>Tamamen Kaldır</span>
+          <span id="lbl-btn-uninstall">Tamamen Kaldır</span>
         </button>
       </footer>
     </main>
 
-    <!-- ALT EKRAN: BAĞLANTIYI TEST ET -->
+    <!-- SHEET: TEST CONNECTION -->
     <section id="view-test" class="view sheet">
-      <div class="sheet-header">
+      <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
-        <h2>Bağlantı Testi</h2>
-        <button id="btn-retest" class="small-action-btn" type="button">Tekrar Test Et</button>
+        <h2 id="title-sheet-test">Bağlantı Testi</h2>
+        <button id="btn-retest" class="small-action-btn" type="button">Tekrarla</button>
       </div>
       <div id="test-content" class="sheet-body"></div>
     </section>
 
-    <!-- ALT EKRAN: NELER DEĞİŞTİ? -->
+    <!-- SHEET: WHAT CHANGED? -->
     <section id="view-diff" class="view sheet">
-      <div class="sheet-header">
+      <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
-        <h2>Neler Değişti?</h2>
-        <button id="btn-diff-restore" class="small-action-btn" type="button">İlk Haline Döndür</button>
+        <h2 id="title-sheet-diff">Neler Değişti?</h2>
+        <button id="btn-diff-restore" class="small-action-btn" type="button">Geri Yükle</button>
       </div>
       <div id="diff-content" class="sheet-body"></div>
     </section>
 
-    <!-- ALT EKRAN: TAMAMEN KALDIR -->
+    <!-- SHEET: UNINSTALL -->
     <section id="view-uninstall" class="view sheet">
-      <div class="sheet-header">
+      <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
-        <h2>Tamamen Kaldır</h2>
+        <h2 id="title-sheet-uninstall">Tamamen Kaldır</h2>
         <span></span>
       </div>
       <div id="uninstall-content" class="sheet-body"></div>

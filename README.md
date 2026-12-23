@@ -1,65 +1,60 @@
-# Yeşil Anahtar (Green Switch)
+# Green Switch
 
-macOS Apple Silicon (`aarch64-apple-darwin`) için Rust + Tauri v2 tabanlı, açık kaynaklı, **sıfır MITM** ve **katı split-routing** ilkesiyle tasarlanmış yerel kapı açıcı.
+An open-source, **zero-MITM**, **strict split-routing** local unlocker for **macOS Apple Silicon (`aarch64-apple-darwin`)**, built with Rust and Tauri v2 — featuring native **English & Turkish** UI support.
 
-> **Felsefe:** İnternetin tamamını bir tünele sokan ağır bir VPN değildir. Yalnızca kullanıcının seçtiği kapıların (ilk aşamada Discord) kilidini yerel olarak açar; bankacılık, e-Devlet, oyunlar ve günlük internet trafiği dokunulmadan doğrudan kendi bağlantınızdan akar.
+> **Philosophy:** Green Switch is **not** a heavy full-tunnel VPN. It only unlocks the specific doors you enable (starting with **Discord — Text & Voice**). Banking, government portals, games, and everyday browsing stay untouched on your direct ISP connection with zero latency or throughput overhead.
 
-## Değiştirilemez Güvenlik ve Mahremiyet İlkeleri
+## Non-Negotiable Security & Privacy Guarantees
 
-1. **Sıfır İçerik Okuma (No MITM / No Root CA):** Sisteme asla özel bir Kök Sertifika (Root CA) yüklenmez, hiçbir HTTPS/TLS trafiği çözülüp okunmaz.
-2. **Katı Split-Routing:** Yalnızca aktif seçili kapıya (MVP: Discord) ait alan adı/IP/ses trafiği işlenir. Sistemin geri kalanı etkilenmez; ping ve hız değişmez.
-3. **Sıfır Veri, Sıfır Telemetri, Sıfır Gizli Log:** Hiçbir veri toplanmaz ve dışarı gönderilmez. Varsayılan olarak diske kalıcı log yazılmaz; teşhis çıktıları yalnızca bellek içinde (in-memory) tutulur.
-4. **Atomik Ağ Yedekleme ve Garantili Geri Yükleme:** Çökme (`panic` / `SIGKILL`), uyku/uyanma veya yeniden başlatmada ağ ayarları otomatik olarak ilk haline döner.
-5. **Kalıntısız Tek Tıkla Kaldırma:** Uygulama kaldırıldığında arka plan servisleri, tercih dosyaları ve önbellekler eksiksiz temizlenir.
-6. **Açık Kaynak Şeffaflığı:** Tüm bağımlılıklar ve SPDX lisansları [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) dosyasında belgelenir. Kapalı kaynaklı harici yürütülebilir dosya içermez.
+1. **Zero Content Inspection (No MITM / No Root CA):** Never installs a custom Root CA certificate and never decrypts HTTPS/TLS traffic. Passwords, banking sessions, and private messages are architecturally impossible to read.
+2. **Strict Split-Routing (`198.18.0.0/15` RFC 2544):** Only domains belonging to active door profiles (MVP: Discord) are routed via an ephemeral `utun` interface. Everything else flows directly through your physical Wi-Fi/Ethernet interface (`en0`/`en1`).
+3. **Zero Telemetry & Zero Disk Logs:** No analytics, device IDs, or browsing history are collected or sent anywhere. Diagnostics stay strictly in an in-memory ring buffer (`0` bytes written to disk), and the WebView enforces `connect-src 'none'`.
+4. **Atomic Network Backup & Guaranteed Recovery:** Before touching any setting, the baseline network state is saved atomically with SHA-256 verification. On quit, crash (`panic`/`SIGKILL`), sleep/wake, or reboot, macOS kernel `utun` teardown and `SCDynamicStoreAddTemporaryValue` automatically restore your original network.
+5. **Zero-Residue One-Click Uninstall:** Built-in **"Remove App and All Traces"** cleans active tunnels, preferences, caches, WebKit storage, and helper artifacts — verified by `ZeroResidueProof` (`0` files, `0` daemons, `0` DNS entries, `0` routes).
+6. **100% Open-Source Transparency:** All **287** Apple Silicon Rust dependencies carry permissive SPDX licenses ([THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)). Zero `npm`/`node_modules` packages and zero closed-source third-party binaries.
 
-## Yol Haritası ve Mevcut Durum
+## Project Architecture & Roadmap
 
-- [x] **Aşama 1:** Mimari tasarım, kapı veri modeli, macOS taşıma karşılaştırması ([docs/architecture.md](docs/architecture.md))
-- [x] **Aşama 2:** Salt okunur teşhis aracı (sisteme dokunmadan DNS, TCP/TLS SNI, yerel DPI parçalama ve UDP/STUN ölçümü)
-- [x] **Aşama 3:** Atomik ağ yedekleme, çökme/uyku geri yükleme ve kalıntısız tek tıkla kaldırma motoru (`green-switch-netguard` + `green-switch-guard`)
-- [x] **Aşama 4:** Çekirdek yönlendirme motoru (MVP Kapısı: Discord Yazı + Ses/UDP — `green-switch-engine`)
-- [x] **Aşama 5:** Sade macOS menü bar arayüzü (Tauri v2, sıfır Node.js, yetki ayrıştırılmış yardımcı — `yesil-anahtar` + `green-switch-helper`)
-- [x] **Aşama 6:** Güvenlik denetimi ([docs/security-audit.md](docs/security-audit.md)), Release `YesilAnahtar.app` paketleme, SHA-256 doğrulama ve bireysel dağıtım rehberi ([docs/distribution.md](docs/distribution.md))
+- [x] **Stage 1 — Architecture & Door Schema:** [docs/architecture.md](docs/architecture.md)
+- [x] **Stage 2 — Read-Only Layered Diagnostics (`green-switch-diag`):** Isolated Baseline, DNS (System vs Plain UDP/53 vs Direct DoH), TCP/TLS SNI + RFC 8446 fragmentation, and UDP/STUN probes with zero system changes.
+- [x] **Stage 3 — Atomic Backup, Crash/Sleep Recovery & Zero-Residue Uninstall (`green-switch-netguard`):** Verified on Apple Silicon macOS with `SIGKILL` (`kill -9`) and sleep/wake tests.
+- [x] **Stage 4 — Core Split-Routing Engine (`green-switch-engine`):** In-tunnel Split-DNS (`198.18.0.2:53`), RFC 2544 Fake-IP pool, `kqueue` batched `utun` I/O, `smoltcp` (`0BSD`) TCP/IP stack, RFC 8446 2-byte TLS record fragmentation (including Post-Quantum ML-KEM ClientHello gathering), and UDP NAT.
+- [x] **Stage 5 — Minimal Menubar UI (`GreenSwitch.app`):** Pure Rust + Tauri v2 (zero Node.js), privilege-separated minimal helper (`green-switch-helper`) with kernel `peer_cred().uid()` enforcement, permissionless app presence detection, and live **TR / EN** language switching.
+- [x] **Stage 6 — Security Audit, Release Packaging & CI:** [docs/security-audit.md](docs/security-audit.md), [docs/distribution.md](docs/distribution.md), automated Apple Silicon GitHub Actions CI, and reproducible `4.0 MB` `GreenSwitch.app` packaging.
 
-## Aşama 2 — Salt Okunur Teşhis Aracını Çalıştırma
+## Quick Start (Build from Source — No Node.js Required)
 
-Sisteme hiçbir ayar yazmadan, yönetici (`sudo`) yetkisi gerektirmeden çalıştırabilirsiniz:
+Requires only Rust (`aarch64-apple-darwin`) on macOS 13+:
 
 ```zsh
-cargo run -p green-switch-diag
+git clone https://github.com/mduhanfindikci/green-switch.git
+cd green-switch
+./scripts/package-macos-arm64.sh
+open dist/GreenSwitch.app
 ```
 
-JSON çıktısı veya ayrıntılı bellek içi olay izi için:
+### CLI Tools
+
+Run the read-only network diagnostic tool (no `sudo`, zero disk writes):
 
 ```zsh
 cargo run -p green-switch-diag -- --trace
-cargo run -p green-switch-diag -- --json
 ```
 
-Belirli bir canlı Discord ses sunucusu (IP:Port) için UDP IP Discovery testi:
+Verify zero residue on your Mac:
 
 ```zsh
-cargo run -p green-switch-diag -- --voice-udp 66.22.244.12:50012
+cargo run -p green-switch-guard-cli -- verify-zero-residue
 ```
 
-## Aşama 5 — Menü Bar Uygulamasını Çalıştırma (Sıfır Node.js / Saf Rust + Tauri v2)
+## Documentation
 
-```zsh
-cargo build -p green-switch-helper -p green-switch-app
-./target/debug/yesil-anahtar
-```
+- [Architecture & Transport Comparison](docs/architecture.md)
+- [Security & Privacy Audit Report](docs/security-audit.md)
+- [Build, Signing & Distribution Guide](docs/distribution.md)
+- [Security Policy](SECURITY.md)
+- [Third-Party SPDX Licenses](THIRD_PARTY_LICENSES.md)
 
-*(Arayüz standart kullanıcı yetkisiyle çalışır; yalnızca kapıyı açtığınızda macOS yönetici onayıyla minimal `green-switch-helper` başlatılır. Uygulamadan çıktığınızda yardımcı da otomatik kapanır ve ağı ilk haline döndürür.)*
+## License
 
-## Aşama 6 — Release `YesilAnahtar.app` Paketleme ve SHA-256 Doğrulama
-
-```zsh
-./scripts/package-macos-arm64.sh
-```
-
-Ayrıntılı güvenlik denetim raporu için [docs/security-audit.md](docs/security-audit.md), ücretsiz kaynak koddan derleme ve ileride Apple Developer ID/Notarization adımları için [docs/distribution.md](docs/distribution.md) dosyasına bakın.
-
-## Lisans
-
-Bu proje [MIT Lisansı](LICENSE) altında açık kaynaklıdır. Üçüncü parti crate lisansları için bkz. [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Released under the [MIT License](LICENSE).

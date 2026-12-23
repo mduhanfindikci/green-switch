@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Yeşil Anahtar — Aşama 3 atomik ağ yedekleme, çökme/uyku kurtarma ve kalıntısız kaldırma test CLI aracı"
+description = "Green Switch — atomic network backup, crash/sleep recovery, and zero-residue uninstall verification CLI"
 
 [lints]
 workspace = true

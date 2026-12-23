@@ -62,7 +62,7 @@ impl AtomicSnapshotStore {
     /// - standart kullanıcı için `~/Library/Application Support/tr.yesilanahtar/baseline.json`
     pub fn default_path() -> PathBuf {
         if is_effective_root() {
-            PathBuf::from("/Library/Application Support/tr.yesilanahtar/baseline.json")
+            Self::system_backup_path()
         } else {
             user_app_support_dir().join("baseline.json")
         }
@@ -141,7 +141,9 @@ impl AtomicSnapshotStore {
 
     /// Sistem seviyesindeki yardımcı yedek yolu (salt okunur UI fark okuması için).
     pub fn system_backup_path() -> PathBuf {
-        PathBuf::from("/Library/Application Support/tr.yesilanahtar/baseline.json")
+        PathBuf::from("/Library/Application Support")
+            .join(crate::APP_IDENTIFIER)
+            .join("baseline.json")
     }
 
     /// Yedeği (ve varsa yarım kalmış `.tmp` dosyalarını) temizler; üst klasör `tr.yesilanahtar`

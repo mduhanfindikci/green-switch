@@ -11,11 +11,17 @@ pub struct UserDoorPreference {
     pub only_when_app_running: bool,
 }
 
-/// Uygulamanın sakladığı tüm kullanıcı tercihlerinin şeması.
+/// Kullanıcının sakladığı tüm kullanıcı tercihlerinin şeması.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPreferences {
     pub schema_version: u32,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub doors: Vec<UserDoorPreference>,
+}
+
+fn default_language() -> String {
+    "tr".to_string()
 }
 
 impl UserPreferences {
@@ -25,6 +31,7 @@ impl UserPreferences {
     pub fn default_mvp() -> Self {
         Self {
             schema_version: Self::CURRENT_SCHEMA_VERSION,
+            language: default_language(),
             doors: vec![UserDoorPreference {
                 door_id: "discord".to_string(),
                 enabled: false,

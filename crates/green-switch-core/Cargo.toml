@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Yeşil Anahtar çekirdek kütüphanesi: kapı profilleri, bellek içi günlük ve salt okunur teşhis motoru"
+description = "Green Switch core library: door profiles, bounded in-memory log, and read-only diagnostic probes"
 
 [lints]
 workspace = true

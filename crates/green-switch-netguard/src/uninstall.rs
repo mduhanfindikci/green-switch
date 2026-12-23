@@ -1,7 +1,9 @@
 use crate::error::NetGuardError;
 use crate::lease::cleanup_managed_resolver_files;
 use crate::snapshot::capture_network_baseline_with_resolver_dir;
-use crate::{APP_IDENTIFIER, RESOLVER_MANAGED_MARKER};
+use crate::{
+    APP_IDENTIFIER, LEGACY_APP_IDENTIFIER, LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -111,8 +113,94 @@ impl UninstallRoots {
                 .join(format!("{APP_IDENTIFIER}.savedState")),
             user_logs: user_home.join("Library/Logs").join(APP_IDENTIFIER),
             etc_resolver_dir: sys_root.join("etc/resolver"),
-            app_bundle: sys_root.join("Applications/YesilAnahtar.app"),
+            app_bundle: sys_root.join("Applications/GreenSwitch.app"),
         }
+    }
+
+    /// Legacy `tr.yesilanahtar` paths from earlier prototype builds so zero residue is guaranteed.
+    pub fn legacy_paths_from_base(sys_root: &Path, user_home: &Path) -> Vec<(ArtifactKind, PathBuf, bool)> {
+        vec![
+            (
+                ArtifactKind::LaunchDaemonPlist,
+                sys_root
+                    .join("Library/LaunchDaemons")
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.helper.plist")),
+                true,
+            ),
+            (
+                ArtifactKind::PrivilegedHelperBinary,
+                sys_root
+                    .join("Library/PrivilegedHelperTools")
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.helper")),
+                true,
+            ),
+            (
+                ArtifactKind::RuntimeSocket,
+                sys_root
+                    .join("var/run")
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.helper.sock")),
+                true,
+            ),
+            (
+                ArtifactKind::SystemAppSupportDir,
+                sys_root
+                    .join("Library/Application Support")
+                    .join(LEGACY_APP_IDENTIFIER),
+                true,
+            ),
+            (
+                ArtifactKind::UserAppSupportDir,
+                user_home
+                    .join("Library/Application Support")
+                    .join(LEGACY_APP_IDENTIFIER),
+                false,
+            ),
+            (
+                ArtifactKind::UserPreferencesPlist,
+                user_home
+                    .join("Library/Preferences")
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.plist")),
+                false,
+            ),
+            (
+                ArtifactKind::UserCachesDir,
+                user_home
+                    .join("Library/Caches")
+                    .join(LEGACY_APP_IDENTIFIER),
+                false,
+            ),
+            (
+                ArtifactKind::UserWebKitDir,
+                user_home
+                    .join("Library/WebKit")
+                    .join(LEGACY_APP_IDENTIFIER),
+                false,
+            ),
+            (
+                ArtifactKind::UserHttpStoragesDir,
+                user_home
+                    .join("Library/HTTPStorages")
+                    .join(LEGACY_APP_IDENTIFIER),
+                false,
+            ),
+            (
+                ArtifactKind::UserSavedStateDir,
+                user_home
+                    .join("Library/Saved Application State")
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.savedState")),
+                false,
+            ),
+            (
+                ArtifactKind::UserLogsDir,
+                user_home.join("Library/Logs").join(LEGACY_APP_IDENTIFIER),
+                false,
+            ),
+            (
+                ArtifactKind::ApplicationBundle,
+                sys_root.join("Applications/YesilAnahtar.app"),
+                true,
+            ),
+        ]
     }
 }
 
@@ -189,14 +277,39 @@ impl UninstallEngine {
             ));
         }
 
-        // Yalnızca `# managed-by: tr.yesilanahtar` işaretli `/etc/resolver/*` dosyalarını ekle
+        // Eski prototip sürümden (`tr.yesilanahtar`) kalan dosya varsa onları da şeffaf plana ekle
+        if let (Some(sys_root), Some(user_home)) = (
+            r.etc_resolver_dir.parent().and_then(Path::parent),
+            r.user_app_support
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent),
+        ) {
+            for (kind, path, req_root) in UninstallRoots::legacy_paths_from_base(sys_root, user_home)
+            {
+                if kind == ArtifactKind::ApplicationBundle && !options.include_app_bundle {
+                    continue;
+                }
+                if fs::symlink_metadata(&path).is_ok() {
+                    artifacts.push(UninstallArtifact {
+                        kind,
+                        path,
+                        exists: true,
+                        requires_root: req_root,
+                    });
+                }
+            }
+        }
+
+        // Yalnızca Green Switch sahiplik işaretini taşıyan `/etc/resolver/*` dosyalarını ekle
         if let Ok(entries) = fs::read_dir(&r.etc_resolver_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Ok(meta) = fs::symlink_metadata(&path)
                     && meta.is_file()
                     && let Ok(text) = fs::read_to_string(&path)
-                    && text.contains(RESOLVER_MANAGED_MARKER)
+                    && (text.contains(RESOLVER_MANAGED_MARKER)
+                        || text.contains(LEGACY_RESOLVER_MANAGED_MARKER))
                 {
                     artifacts.push(UninstallArtifact {
                         kind: ArtifactKind::ManagedResolverFile,
@@ -233,6 +346,16 @@ impl UninstallEngine {
                 daemon_bootout_attempted = true;
                 let _ = Command::new("/bin/launchctl")
                     .args(["bootout", &format!("system/{APP_IDENTIFIER}.helper")])
+                    .output();
+            }
+            if let Some(launch_dir) = options.paths.launch_daemon_plist.parent()
+                && launch_dir
+                    .join(format!("{LEGACY_APP_IDENTIFIER}.helper.plist"))
+                    .exists()
+            {
+                daemon_bootout_attempted = true;
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", &format!("system/{LEGACY_APP_IDENTIFIER}.helper")])
                     .output();
             }
 
@@ -312,7 +435,7 @@ impl UninstallEngine {
             && !residual_split_route_present;
 
         let summary_tr = if clean {
-            "Doğrulandı: Mac'inizde Yeşil Anahtar'a ait 0 kalıntı dosya, 0 arka plan servisi, 0 DNS kaydı ve 0 sanal rota bulunmaktadır."
+            "Doğrulandı: Mac'inizde Green Switch'e ait 0 kalıntı dosya, 0 arka plan servisi, 0 DNS kaydı ve 0 sanal rota bulunmaktadır."
                 .to_string()
         } else {
             format!(
@@ -354,7 +477,14 @@ pub fn is_allowed_uninstall_path(path: &Path) -> bool {
 
     matches!(
         file_name,
-        "tr.yesilanahtar"
+        "com.greenswitch.app"
+            | "com.greenswitch.app.plist"
+            | "com.greenswitch.app.savedState"
+            | "com.greenswitch.app.helper"
+            | "com.greenswitch.app.helper.plist"
+            | "com.greenswitch.app.helper.sock"
+            | "GreenSwitch.app"
+            | "tr.yesilanahtar"
             | "tr.yesilanahtar.plist"
             | "tr.yesilanahtar.savedState"
             | "tr.yesilanahtar.helper"
@@ -400,7 +530,7 @@ fn detect_running_green_switch_daemons() -> Vec<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines()
-        .filter(|line| line.contains(APP_IDENTIFIER))
+        .filter(|line| line.contains(APP_IDENTIFIER) || line.contains(LEGACY_APP_IDENTIFIER))
         .map(|line| line.trim().to_string())
         .collect()
 }
@@ -424,6 +554,15 @@ mod tests {
         assert!(!is_allowed_uninstall_path(Path::new("relative/tr.yesilanahtar")));
 
         assert!(is_allowed_uninstall_path(Path::new(
+            "/Library/LaunchDaemons/com.greenswitch.app.helper.plist"
+        )));
+        assert!(is_allowed_uninstall_path(Path::new(
+            "/Users/duhan/Library/Application Support/com.greenswitch.app"
+        )));
+        assert!(is_allowed_uninstall_path(Path::new(
+            "/Applications/GreenSwitch.app"
+        )));
+        assert!(is_allowed_uninstall_path(Path::new(
             "/Library/LaunchDaemons/tr.yesilanahtar.helper.plist"
         )));
         assert!(is_allowed_uninstall_path(Path::new(
@@ -432,6 +571,36 @@ mod tests {
         assert!(is_allowed_uninstall_path(Path::new(
             "/Applications/YesilAnahtar.app"
         )));
+    }
+
+    #[test]
+    fn zero_residue_uninstall_also_cleans_legacy_prototype_paths() {
+        let base = std::env::temp_dir().join(format!("gs_uninstall_legacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sys_root = base.join("sys");
+        let user_home = base.join("home");
+        let roots = UninstallRoots::from_base_dirs(&sys_root, &user_home);
+
+        let legacy_user_support = user_home.join("Library/Application Support/tr.yesilanahtar");
+        let legacy_user_caches = user_home.join("Library/Caches/tr.yesilanahtar");
+        assert!(fs::create_dir_all(&legacy_user_support).is_ok());
+        assert!(fs::create_dir_all(&legacy_user_caches).is_ok());
+        assert!(fs::write(legacy_user_support.join("preferences.json"), "{}").is_ok());
+
+        let opts = UninstallOptions {
+            dry_run: false,
+            include_app_bundle: false,
+            paths: roots,
+        };
+        let rep = UninstallEngine::execute(&opts);
+        assert!(rep.is_ok());
+        if let Ok(r) = rep {
+            assert!(r.proof.residual_files.is_empty());
+            assert!(!legacy_user_support.exists());
+            assert!(!legacy_user_caches.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

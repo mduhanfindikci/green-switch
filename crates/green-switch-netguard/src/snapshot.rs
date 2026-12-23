@@ -1,6 +1,6 @@
 use crate::atomic_store::sha256_hex;
 use crate::error::NetGuardError;
-use crate::{RESOLVER_MANAGED_MARKER, UTUN_DNS_IPV4};
+use crate::{LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER, UTUN_DNS_IPV4};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -110,7 +110,8 @@ pub fn scan_resolver_dir(resolver_dir: &Path) -> Vec<ResolverFileRecord> {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        let managed = text.contains(RESOLVER_MANAGED_MARKER);
+        let managed = text.contains(RESOLVER_MANAGED_MARKER)
+            || text.contains(LEGACY_RESOLVER_MANAGED_MARKER);
         records.push(ResolverFileRecord {
             file_name: file_name.to_string(),
             sha256_hex: sha256_hex(&bytes),

@@ -1,16 +1,10 @@
 #![deny(unsafe_code)]
 
-//! **Yeşil Anahtar — Ağ Koruma ve Kalıntısız Kaldırma Motoru (`green-switch-netguard`)**
+//! **Green Switch — Network Protection & Zero-Residue Uninstall Engine (`green-switch-netguard`)**
 //!
-//! Bu kütüphane Aşama 3'ün tüm güvenlik garantilerini tek başına ve kanıtlanabilir biçimde uygular:
-//! 1. **Atomik Ağ Yedekleme:** Ağda tek bir değişiklik yapmadan önce mevcut durum SHA-256 doğrulamalı
-//!    atomik (`temp -> fsync -> rename -> dir fsync`) biçimde kaydedilir.
-//! 2. **Çökme (`SIGKILL`/`panic`) Garantili Geri Yükleme:** `utun` arayüzü çekirdek FD ömrüne,
-//!    Split-DNS kaydı ise `SCDynamicStoreAddTemporaryValue` bellek içi oturum ömrüne bağlıdır.
-//! 3. **Uyku / Uyanma ve Arayüz Değişimi Koruması:** IOKit güç bildirimleri ve `SCDynamicStore`
-//!    ağ değişim izleyicisi ile uyku sonrası ağ tutarlılığı korunur.
-//! 4. **Kalıntısız Tek Tıkla Kaldırma:** Yalnızca `tr.yesilanahtar` izinli yol listesindeki tüm
-//!    servis, tercih, önbellek ve yedek dosyaları temizlenir ve `ZeroResidueProof` ile kanıtlanır.
+//! Enforces atomic network backup, crash-safe ephemeral `utun`/Split-DNS leasing,
+//! IOKit sleep/wake + network-change healing, live transparency diffs, and
+//! allowlist-guarded zero-residue uninstallation with `ZeroResidueProof`.
 
 pub mod atomic_store;
 pub mod error;
@@ -36,15 +30,21 @@ pub use uninstall::{
     UninstallPlan, UninstallRoots, ZeroResidueProof,
 };
 
-/// Yeşil Anahtar'ın tüm sistem bileşenleri için sabit ters-alan-adı tanımlayıcısı.
-pub const APP_IDENTIFIER: &str = "tr.yesilanahtar";
-/// Ephemeral Split-DNS için `SCDynamicStore` servis kimliği.
-pub const SC_SERVICE_ID: &str = "tr.yesilanahtar.splitdns";
-/// `utun` sanal kapı arayüzünün yerel RFC 2544 IPv4 adresi (istemci ucu).
+/// Green Switch primary reverse-DNS bundle identifier.
+pub const APP_IDENTIFIER: &str = "com.greenswitch.app";
+/// Legacy identifier from early prototypes (also cleaned on uninstall for zero residue).
+pub const LEGACY_APP_IDENTIFIER: &str = "tr.yesilanahtar";
+/// Ephemeral Split-DNS service key identifier in `SCDynamicStore`.
+pub const SC_SERVICE_ID: &str = "com.greenswitch.splitdns";
+/// Legacy `SCDynamicStore` service key from early prototypes (also cleaned on restore/uninstall).
+pub const LEGACY_SC_SERVICE_ID: &str = "tr.yesilanahtar.splitdns";
+/// `utun` virtual interface local IPv4 address (client side, RFC 2544).
 pub const UTUN_LOCAL_IPV4: &str = "198.18.0.1";
-/// `utun` sanal kapı arayüzünün karşı uç ve tünel içi Split-DNS IPv4 adresi (port 53).
+/// `utun` virtual interface peer and in-tunnel Split-DNS IPv4 address (port 53).
 pub const UTUN_DNS_IPV4: &str = "198.18.0.2";
-/// `utun` sanal kapı arayüzünün katı split-routing alt ağı (RFC 2544 — kamusal internette kullanılmaz).
+/// `utun` strict split-routing subnet (RFC 2544 — never used on the public internet).
 pub const UTUN_SPLIT_CIDR: &str = "198.18.0.0/15";
-/// `/etc/resolver/*` fallback dosyaları (gerekirse) için zorunlu sahip etiketi.
-pub const RESOLVER_MANAGED_MARKER: &str = "# managed-by: tr.yesilanahtar";
+/// Ownership marker for managed `/etc/resolver/*` fallback files (if ever used).
+pub const RESOLVER_MANAGED_MARKER: &str = "# managed-by: com.greenswitch.app";
+/// Legacy ownership marker from early prototypes (also matched on cleanup/uninstall).
+pub const LEGACY_RESOLVER_MANAGED_MARKER: &str = "# managed-by: tr.yesilanahtar";

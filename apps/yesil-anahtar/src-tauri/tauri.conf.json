@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Yeşil Anahtar",
+  "productName": "Green Switch",
   "version": "0.1.0",
-  "identifier": "tr.yesilanahtar",
+  "identifier": "com.greenswitch.app",
   "build": {
     "frontendDist": "../ui"
   },
@@ -15,9 +15,9 @@
     "windows": [
       {
         "label": "main",
-        "title": "Yeşil Anahtar",
-        "width": 388,
-        "height": 580,
+        "title": "Green Switch",
+        "width": 396,
+        "height": 484,
         "resizable": false,
         "fullscreen": false,
         "visible": true,

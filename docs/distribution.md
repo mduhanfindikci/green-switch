@@ -1,12 +1,12 @@
-# Bireysel Geliştirici Dağıtım ve Güvenli Derleme Rehberi (macOS Apple Silicon)
+# Build, Signing & Distribution Guide (macOS Apple Silicon)
 
-Yeşil Anahtar, bireysel bir geliştirici tarafından ücretli Apple Developer Programı (\$99/yıl) zorunluluğu olmadan da güvenle derlenip kullanılabilmesi için tasarlanmıştır.
+Green Switch is designed so individual developers and privacy-conscious users can build, audit, and run it on Apple Silicon Macs without requiring a paid Apple Developer Program (\$99/year) membership.
 
 ---
 
-## Seçenek A — Kaynak Koddan Ücretsiz ve Doğrulanabilir Derleme (Önerilen)
+## Option A — Reproducible Build from Source (Recommended, Free)
 
-Herhangi bir macOS Apple Silicon (M1/M2/M3/M4) kullanıcısı, hiçbir üçüncü parti ikili dosyaya güvenmek zorunda kalmadan uygulamayı kendi bilgisayarında 2 dakikada derleyebilir (Node.js gerekmez, yalnızca Rust araç zinciri yeterlidir):
+Requires only Rust (`aarch64-apple-darwin`) on macOS 13+ (no Node.js or Xcode project required):
 
 ```zsh
 git clone https://github.com/mduhanfindikci/green-switch.git
@@ -14,52 +14,52 @@ cd green-switch
 ./scripts/package-macos-arm64.sh
 ```
 
-Bu komut sırasıyla:
-1. Katı `cargo clippy --all-targets -- -D warnings` denetimini çalıştırır,
-2. Apple Silicon (`aarch64-apple-darwin`) Release ikililerini LTO ve sembol temizliğiyle derler,
-3. Bağımsız **`dist/YesilAnahtar.app`** paketini (`yesil-anahtar` + `green-switch-helper` + `LICENSE` + `THIRD_PARTY_LICENSES.md` dahil) oluşturur,
-4. Yerel ad-hoc kod imzası (`codesign --force --deep --sign -`) uygular ve doğrular,
-5. `dist/YesilAnahtar-0.1.0-aarch64-apple-darwin.zip` arşivini ve **`dist/SHA256SUMS.txt`** özet dosyasını üretir.
+The script automatically:
+1. Runs `cargo clippy --all-targets -- -D warnings`,
+2. Compiles optimized Apple Silicon Release binaries (`opt-level = 3`, Thin LTO, stripped symbols),
+3. Packages self-contained **`dist/GreenSwitch.app`** (`green-switch`, `green-switch-helper`, `icon.icns`, `LICENSE`, `THIRD_PARTY_LICENSES.md`),
+4. Applies and verifies a local ad-hoc signature (`codesign --verify --deep --strict`),
+5. Creates **`dist/GreenSwitch-0.1.0-aarch64-apple-darwin.zip`** (~4 MB) and **`dist/SHA256SUMS.txt`**.
 
-Kurulum için:
+To install locally:
 
 ```zsh
-cp -R dist/YesilAnahtar.app /Applications/
-open /Applications/YesilAnahtar.app
+cp -R dist/GreenSwitch.app /Applications/
+open /Applications/GreenSwitch.app
 ```
 
 ---
 
-## Seçenek B — GitHub Releases ile Ücretsiz Paylaşım ve SHA-256 Doğrulama
+## Option B — Sharing Ad-Hoc Signed GitHub Releases & SHA-256 Verification
 
-Ücretli Apple Developer ID sertifikası olmadan GitHub Releases üzerinden `.zip` paylaşıldığında, indirilen paket macOS Gatekeeper tarafından *"Geliştirici doğrulanamıyor"* uyarısı gösterebilir. Bu durum macOS'un standart güvenlik davranışıdır; kullanıcılara asla Gatekeeper'ı sistem genelinde kapatmaları (`spctl --master-disable`) önerilmez.
+When distributing `.zip` releases without a paid Apple Developer ID certificate, macOS Gatekeeper displays an *"unidentified developer"* warning on first launch. Users should **never** disable Gatekeeper globally (`spctl --master-disable`).
 
-Bunun yerine dürüst ve güvenli doğrulama adımları:
+Recommended safe verification flow:
 
-1. **Önce SHA-256 doğrulaması yapın:**
+1. **Verify the SHA-256 checksum first:**
    ```zsh
    shasum -a 256 -c SHA256SUMS.txt
    ```
-2. Arşivi açıp `YesilAnahtar.app` paketini `/Applications` klasörüne taşıyın.
-3. İlk açılışta **Sistem Ayarları → Gizlilik ve Güvenlik** altından yalnızca bu uygulama için **"Yine de Aç"** onayı verin (veya şüphe duyuyorsanız Seçenek A ile doğrudan kaynak koddan derleyin).
+2. Extract and move `GreenSwitch.app` into `/Applications`.
+3. On first open, approve **only this app** under **System Settings → Privacy & Security → Open Anyway** (or build directly from source via Option A).
 
 ---
 
-## Seçenek C — İleride Apple Developer ID + Notarization Eklendiğinde
+## Option C — Apple Developer ID Signing & Notarization (Optional Future Path)
 
-İleride Apple Developer Programı (\$99/yıl) alındığında, mimaride **hiçbir kod değişikliği yapmadan** (System Extension / özel entitlement onayı gerekmeden) aynı paketleme betiğiyle imzalayıp notarize edebilirsiniz:
+Whenever you decide to add an Apple Developer ID certificate, no architectural or code changes are required:
 
 ```zsh
-# 1. Developer ID ile Hardened Runtime imzalı paketleme
-APPLE_SIGNING_IDENTITY="Developer ID Application: Ad Soyad (TEAMID)" \
+# 1. Build and sign with Hardened Runtime + secure timestamp
+APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
   ./scripts/package-macos-arm64.sh
 
-# 2. Apple Notarization servisine gönderme
-xcrun notarytool submit dist/YesilAnahtar-0.1.0-aarch64-apple-darwin.zip \
-  --keychain-profile "yesil-anahtar-notary" \
+# 2. Submit to Apple Notary Service
+xcrun notarytool submit dist/GreenSwitch-0.1.0-aarch64-apple-darwin.zip \
+  --keychain-profile "green-switch-notary" \
   --wait
 
-# 3. Notarization biletini .app paketine zımbalama (çevrimdışı Gatekeeper geçişi)
-xcrun stapler staple dist/YesilAnahtar.app
-spctl --assess --type execute --verbose=4 dist/YesilAnahtar.app
+# 3. Staple notarization ticket and verify Gatekeeper assessment
+xcrun stapler staple dist/GreenSwitch.app
+spctl --assess --type execute --verbose=4 dist/GreenSwitch.app
 ```

@@ -114,6 +114,11 @@ async fn main() -> ExitCode {
         }
     }
 
+    // Önce dinleyiciyi kapat ve soket dosyasını hemen sil ki bekleyen başka bir istemci
+    // post-exit süpürme sırasında eski sokete takılmasın!
+    drop(listener);
+    let _ = fs::remove_file(&cli.socket);
+
     // Garantili kapanış: aktif motor varsa durdur ve ağı ilk haline döndür
     if let Some(engine) = state.engine.take() {
         let _ = engine.stop().await;
@@ -132,7 +137,6 @@ async fn main() -> ExitCode {
         let _ = UninstallEngine::execute(&sweep_opts);
     }
 
-    let _ = fs::remove_file(&cli.socket);
     ExitCode::SUCCESS
 }
 

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Yeşil Anahtar — Minimal, yetki ayrıştırılmış (UID doğrulamalı Unix soket) macOS ağ yardımcısı"
+description = "Green Switch — minimal privilege-separated macOS helper with kernel UID-verified Unix socket IPC"
 
 [lints]
 workspace = true

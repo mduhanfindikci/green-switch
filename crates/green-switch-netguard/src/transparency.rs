@@ -108,15 +108,15 @@ pub fn compute_system_diff(
             .to_string()
     } else if green_switch_clean && external_network_changed {
         format!(
-            "Yeşil Anahtar tamamen temiz (0 kalıntı). Oturum sırasında fiziksel ağınız ({} -> {}) macOS tarafından güncellendi.",
+            "Green Switch tamamen temiz (0 kalıntı). Oturum sırasında fiziksel ağınız ({} -> {}) macOS tarafından güncellendi.",
             baseline.primary_interface.as_deref().unwrap_or("-"),
             current.primary_interface.as_deref().unwrap_or("-")
         )
     } else if active_changes_tr.is_empty() {
-        "Yeşil Anahtar aktif değil (0 kalıntı).".to_string()
+        "Green Switch aktif değil (0 kalıntı).".to_string()
     } else {
         format!(
-            "Yeşil Anahtar şu an {} dar ve geçici kapı ayarı uyguluyor; sistemin geri kalanı dokunulmadan çalışıyor.",
+            "Green Switch şu an {} dar ve geçici kapı ayarı uyguluyor; sistemin geri kalanı dokunulmadan çalışıyor.",
             active_changes_tr.len()
         )
     };

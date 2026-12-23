@@ -8,7 +8,7 @@
 //! `configd` bu anahtarları **otomatik olarak siler**.
 
 use crate::error::NetGuardError;
-use crate::{APP_IDENTIFIER, SC_SERVICE_ID};
+use crate::{APP_IDENTIFIER, LEGACY_SC_SERVICE_ID, SC_SERVICE_ID};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::{CFDictionary, CFMutableDictionary};
@@ -280,12 +280,13 @@ pub fn read_global_dns_servers() -> Vec<String> {
     get_dict_string_array(&dict, "ServerAddresses")
 }
 
-/// Salt okunur: Yeşil Anahtar'a ait geçici Split-DNS kaydının şu an `configd`'de olup olmadığını kontrol eder.
+/// Salt okunur: Green Switch'e ait geçici Split-DNS kaydının şu an `configd`'de olup olmadığını kontrol eder.
 pub fn is_green_switch_sc_dns_present() -> bool {
-    copy_sc_dictionary(&sc_dns_key()).is_some()
+    let legacy_dns_key = format!("State:/Network/Service/{LEGACY_SC_SERVICE_ID}/DNS");
+    copy_sc_dictionary(&sc_dns_key()).is_some() || copy_sc_dictionary(&legacy_dns_key).is_some()
 }
 
-/// Kurtarma/kaldırma: Yeşil Anahtar'ın `SCDynamicStore` anahtarlarını (varsa) açıkça kaldırır.
+/// Kurtarma/kaldırma: Green Switch'in `SCDynamicStore` anahtarlarını (varsa eski prototip dahil) açıkça kaldırır.
 pub fn force_remove_green_switch_sc_keys() -> Result<bool, NetGuardError> {
     let session_name = CFString::new(APP_IDENTIFIER);
     // SAFETY: Geçerli allocator ve session adı ile salt yönetim oturumu açılır.
@@ -305,18 +306,23 @@ pub fn force_remove_green_switch_sc_keys() -> Result<bool, NetGuardError> {
 
     let dns_k = CFString::new(&sc_dns_key());
     let ipv4_k = CFString::new(&sc_ipv4_key());
+    let legacy_dns_k = CFString::new(&format!("State:/Network/Service/{LEGACY_SC_SERVICE_ID}/DNS"));
+    let legacy_ipv4_k =
+        CFString::new(&format!("State:/Network/Service/{LEGACY_SC_SERVICE_ID}/IPv4"));
     // SAFETY: Geçerli `store` ile yalnızca kendi servis anahtarlarımız silinir ve oturum serbest bırakılır.
     let removed = unsafe {
         let r1 = SCDynamicStoreRemoveValue(store, dns_k.as_concrete_TypeRef()) != 0;
         let r2 = SCDynamicStoreRemoveValue(store, ipv4_k.as_concrete_TypeRef()) != 0;
+        let r3 = SCDynamicStoreRemoveValue(store, legacy_dns_k.as_concrete_TypeRef()) != 0;
+        let r4 = SCDynamicStoreRemoveValue(store, legacy_ipv4_k.as_concrete_TypeRef()) != 0;
         CFRelease(store);
-        r1 || r2
+        r1 || r2 || r3 || r4
     };
     Ok(removed)
 }
 
 fn copy_sc_dictionary(key: &str) -> Option<CFDictionary> {
-    let name = CFString::new("tr.yesilanahtar.reader");
+    let name = CFString::new("com.greenswitch.reader");
     // SAFETY: Salt okunur `SCDynamicStoreCreate` oturumu.
     let store = unsafe {
         SCDynamicStoreCreate(

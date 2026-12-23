@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Yeşil Anahtar — macOS atomik ağ yedekleme, ephemeral utun/Split-DNS kiralama, uyku/uyanma koruması ve kalıntısız kaldırma motoru"
+description = "Green Switch — macOS atomic network backup, ephemeral utun/Split-DNS lease, sleep/wake guard, and zero-residue uninstall engine"
 
 # Yalnızca 3 dar ve denetimli macOS FFI modülünde (darwin_utun, darwin_scstore, darwin_power)
 # `unsafe` izni vardır; geri kalan tüm modüller `#![deny(unsafe_code)]` altında güvenlidir.

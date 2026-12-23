@@ -6,13 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Yeşil Anahtar — macOS Apple Silicon için sade Tauri v2 menü bar arayüzü"
+description = "Green Switch — minimal macOS Apple Silicon Tauri v2 menubar application"
 
 [lints]
 workspace = true
 
 [[bin]]
-name = "yesil-anahtar"
+name = "green-switch"
 path = "src/main.rs"
 
 [build-dependencies]
