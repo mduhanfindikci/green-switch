@@ -59,9 +59,9 @@ pub async fn ensure_helper_running(client: &HelperClient, lang: &str) -> Result<
     .await
     .map_err(|err| format!("Auth task error: {err}"))??;
 
-    // Yardımcının soketi açmasını bekle (en fazla ~5 sn, ilk kontrol 60 ms)
-    for attempt in 0..32 {
-        let wait_ms = if attempt == 0 { 60 } else { 150 };
+    // Yardımcının soketi açmasını bekle (normalde ~20-40 ms içinde hazır olur, en fazla ~3.5 sn)
+    for attempt in 0..50 {
+        let wait_ms = if attempt < 20 { 25 } else { 100 };
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         if client.ping().await {
             return Ok(());
@@ -76,8 +76,26 @@ pub async fn ensure_helper_running(client: &HelperClient, lang: &str) -> Result<
 }
 
 /// Yalnızca sabit ve doğrulanmış `green-switch-helper` ikilisini macOS yönetici onayıyla başlatır.
-/// Apple TN2065 gereği `</dev/null >/dev/null 2>&1 &` tüm akışları kapatır: `osascript` asla takılmaz,
-/// diske 0 bayt log yazılır.
+///
+/// NOT: macOS `/usr/bin/nohup`, `authtrampoline` (root system domain) içinde
+/// `_vprocmgr_detach_from_console` çağrısıyla "Session adoption is only allowed in user domains"
+/// hatası verip `green-switch-helper`'ı hiç başlatmadan çıkabilir. Bu yüzden POSIX `trap '' HUP;`
+/// + `</dev/null >/dev/null 2>&1 &` (Apple TN2065) kullanılır: sıfır disk logu, sıfır takılma, ~20 ms açılış.
+fn build_helper_launch_shell_cmd(
+    bin_str: &str,
+    socket_path: &str,
+    allowed_uid: u32,
+    parent_pid: u32,
+) -> String {
+    format!(
+        "trap '' HUP; {} --socket {} --allowed-uid {} --parent-pid {} </dev/null >/dev/null 2>&1 &",
+        shell_single_quote(bin_str),
+        shell_single_quote(socket_path),
+        allowed_uid,
+        parent_pid
+    )
+}
+
 fn launch_helper_via_macos_auth(
     helper_bin: &Path,
     socket_path: &str,
@@ -89,13 +107,7 @@ fn launch_helper_via_macos_auth(
         .to_str()
         .ok_or_else(|| "Helper path is not valid UTF-8".to_string())?;
 
-    let shell_cmd = format!(
-        "nohup {} --socket {} --allowed-uid {} --parent-pid {} </dev/null >/dev/null 2>&1 &",
-        shell_single_quote(bin_str),
-        shell_single_quote(socket_path),
-        allowed_uid,
-        parent_pid
-    );
+    let shell_cmd = build_helper_launch_shell_cmd(bin_str, socket_path, allowed_uid, parent_pid);
 
     let prompt_text = if lang == "en" {
         "Green Switch wants to open a temporary split-routing interface for your selected door."
@@ -170,5 +182,15 @@ mod tests {
 
         let escaped = escape_applescript_string("echo \"a\\b\"");
         assert_eq!(escaped, "echo \\\"a\\\\b\\\"");
+
+        let cmd = build_helper_launch_shell_cmd(
+            "/Users/duhan/Projeler/green switch/dist/GreenSwitch.app/Contents/MacOS/green-switch-helper",
+            "/var/run/com.greenswitch.app.helper.sock",
+            501,
+            12345,
+        );
+        assert!(cmd.starts_with("trap '' HUP; "));
+        assert!(!cmd.contains("nohup"));
+        assert!(cmd.ends_with("</dev/null >/dev/null 2>&1 &"));
     }
 }

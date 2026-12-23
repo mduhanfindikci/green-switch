@@ -48,6 +48,8 @@ struct HelperState {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `authtrampoline` kabuk çıkışı sırasında olası SIGHUP sinyallerini en başta güvenle yut.
+    let _sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let cli = Cli::parse();
 
     // Önceki çalışmadan kalmış eski soket dosyasını temizle
@@ -239,7 +241,7 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
             let config = EngineConfig::for_door(door);
             match RunningEngine::start(config).await {
                 Ok(engine) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                     let lease_status = engine.inspect_lease_status().ok();
                     state.active_door_id = Some(door_id.clone());
                     state.engine = Some(engine);

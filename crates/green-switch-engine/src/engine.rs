@@ -175,8 +175,8 @@ impl RunningEngine {
             }
         });
 
-        // 5. macOS önbelleğindeki eski zehirli (`195.175.254.2`) DNS kayıtlarını temizle
-        flush_macos_dns_cache_best_effort();
+        // 5. macOS önbelleğindeki eski zehirli (`195.175.254.2`) DNS kayıtlarını arka planda anında temizle
+        drop(tokio::task::spawn_blocking(flush_macos_dns_cache_best_effort));
 
         let handle = EngineHandle {
             door_id: config.door.id,
