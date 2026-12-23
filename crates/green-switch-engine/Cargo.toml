@@ -1,0 +1,36 @@
+[package]
+name = "green-switch-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Yeşil Anahtar — Katı split-routing (RFC 2544 Fake-IP + smoltcp + RFC 8446 TLS parçalama + UDP) çekirdek yönlendirme motoru"
+
+# Yalnızca `utun_io.rs` içinde `fcntl(O_NONBLOCK)` ve `read`/`write` için dar denetimli `unsafe` izni vardır;
+# geri kalan tüm yönlendirme, DNS, TCP/TLS parçalama ve UDP modülleri `#![deny(unsafe_code)]` altındadır.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+green-switch-core = { path = "../green-switch-core" }
+green-switch-netguard = { path = "../green-switch-netguard" }
+hickory-proto.workspace = true
+rustls.workspace = true
+serde.workspace = true
+smoltcp.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

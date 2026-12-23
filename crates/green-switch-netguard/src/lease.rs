@@ -116,6 +116,10 @@ impl EphemeralNetworkLease {
         self.utun.interface_name()
     }
 
+    pub fn utun_raw_fd(&self) -> std::os::fd::RawFd {
+        self.utun.raw_fd()
+    }
+
     /// Aktif kiralama durumunu canlı macOS çekirdek/DNS sorgularıyla doğrular.
     pub fn inspect_status(&self) -> Result<LeaseStatus, NetGuardError> {
         let scutil_out = read_scutil_dns_text();

@@ -1,0 +1,22 @@
+[package]
+name = "green-switch-engine-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Yeşil Anahtar — Aşama 4 çekirdek yönlendirme motoru (MVP Kapısı: Discord) canlı test CLI aracı"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "green-switch-engine"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+green-switch-core = { path = "../green-switch-core" }
+green-switch-engine = { path = "../green-switch-engine" }
+tokio.workspace = true

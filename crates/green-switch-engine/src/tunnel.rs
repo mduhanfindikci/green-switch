@@ -1,0 +1,490 @@
+use crate::fake_ip::FakeIpTable;
+use crate::tcp_outbound::{DownlinkEvent, OutboundTcpParams, run_outbound_tcp_bridge};
+use crate::udp_bridge::UdpNatBridge;
+use crate::utun_io::AsyncUtunIo;
+use green_switch_core::diagnostics::types::ClientHelloSplitMode;
+use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
+use std::collections::{HashMap, VecDeque};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+const UTUN_MTU: usize = 1500;
+const TCP_SOCKET_BUFFER_SIZE: usize = 65_536;
+const MAX_CONCURRENT_TCP_CONNS: usize = 512;
+
+/// Tünelin paylaştığı atomik sayaçlar (yalnızca bellek içi, sıfır PII).
+#[derive(Debug, Default)]
+pub struct TunnelCounters {
+    pub tcp_connections_opened: Arc<AtomicU64>,
+    pub tcp_connections_active: Arc<AtomicU64>,
+    pub udp_datagrams_relayed: Arc<AtomicU64>,
+    pub bytes_uplink: Arc<AtomicU64>,
+    pub bytes_downlink: Arc<AtomicU64>,
+}
+
+/// `smoltcp` için bellek içi L3 (`Medium::Ip`) sanal cihazı.
+struct UtunPhyDevice {
+    rx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<Vec<u8>>,
+}
+
+impl UtunPhyDevice {
+    fn new() -> Self {
+        Self {
+            rx_queue: VecDeque::with_capacity(64),
+            tx_queue: VecDeque::with_capacity(64),
+        }
+    }
+}
+
+struct VecRxToken(Vec<u8>);
+
+impl RxToken for VecRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+struct VecTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl TxToken for VecTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0_u8; len];
+        let result = f(&mut buf);
+        self.0.push_back(buf);
+        result
+    }
+}
+
+impl Device for UtunPhyDevice {
+    type RxToken<'a> = VecRxToken;
+    type TxToken<'a> = VecTxToken<'a>;
+
+    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx_queue.pop_front()?;
+        Some((VecRxToken(pkt), VecTxToken(&mut self.tx_queue)))
+    }
+
+    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(VecTxToken(&mut self.tx_queue))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = UTUN_MTU;
+        caps
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcpFourTuple {
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+}
+
+struct ActiveTcpBridge {
+    tuple: TcpFourTuple,
+    uplink_tx: Option<mpsc::Sender<Vec<u8>>>,
+    pending_downlink: VecDeque<u8>,
+    remote_eof: bool,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// `utun` <-> `smoltcp` (TCP + RFC 8446 parçalama) + UDP NAT olay döngüsü.
+pub async fn run_utun_tunnel(
+    utun_io: AsyncUtunIo,
+    fake_ip_table: Arc<FakeIpTable>,
+    split_mode: ClientHelloSplitMode,
+    counters: Arc<TunnelCounters>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let started_at = Instant::now();
+    let mut device = UtunPhyDevice::new();
+
+    let mut cfg = SmolConfig::new(HardwareAddress::Ip);
+    cfg.random_seed = 0x5945_5349_4C41_4E41; // deterministic-safe seed, real randomness per TCP/TLS
+
+    let mut iface = Interface::new(cfg, &mut device, smol_now(started_at));
+    iface.set_any_ip(true);
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 15));
+    });
+    let _ = iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(198, 18, 0, 1));
+
+    let mut sockets = SocketSet::new(Vec::new());
+    let mut bridges: HashMap<SocketHandle, ActiveTcpBridge> = HashMap::new();
+    let mut tuple_index: HashMap<TcpFourTuple, SocketHandle> = HashMap::new();
+
+    let (downlink_tx, mut downlink_rx) = mpsc::channel::<DownlinkEvent>(512);
+    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<Vec<u8>>(256);
+
+    let mut udp_bridge = UdpNatBridge::new(
+        Arc::clone(&fake_ip_table),
+        udp_reply_tx,
+        Arc::clone(&counters.udp_datagrams_relayed),
+        Arc::clone(&counters.bytes_uplink),
+        Arc::clone(&counters.bytes_downlink),
+    );
+
+    let mut cleanup_tick = tokio::time::interval(Duration::from_secs(15));
+    cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let now = smol_now(started_at);
+        let poll_delay = iface.poll_delay(now, &sockets);
+
+        let timer_fut = async {
+            match poll_delay {
+                Some(d) => {
+                    let micros = d.total_micros().max(1_000);
+                    tokio::time::sleep(Duration::from_micros(micros)).await;
+                }
+                None => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            read_res = utun_io.read_ipv4_packet() => {
+                let Ok(Some(pkt)) = read_res else {
+                    continue;
+                };
+                if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+                    continue;
+                }
+                match pkt[9] {
+                    // TCP
+                    6 => {
+                        maybe_prepare_tcp_listener(
+                            &pkt,
+                            &fake_ip_table,
+                            split_mode,
+                            &counters,
+                            &downlink_tx,
+                            &mut sockets,
+                            &mut bridges,
+                            &mut tuple_index,
+                        );
+                        device.rx_queue.push_back(pkt);
+                    }
+                    // UDP
+                    17 => {
+                        udp_bridge.handle_uplink_packet(&pkt).await;
+                    }
+                    _ => {}
+                }
+            }
+            Some(dl_event) = downlink_rx.recv() => {
+                apply_downlink_event(dl_event, &mut sockets, &mut bridges);
+                // Kanalda bekleyen diğer indirme olaylarını da tek seferde topla
+                while let Ok(ev) = downlink_rx.try_recv() {
+                    apply_downlink_event(ev, &mut sockets, &mut bridges);
+                }
+            }
+            Some(udp_reply_pkt) = udp_reply_rx.recv() => {
+                let _ = utun_io.write_ipv4_packet(&udp_reply_pkt).await;
+            }
+            _ = timer_fut => {}
+            _ = cleanup_tick.tick() => {
+                udp_bridge.reap_idle_flows();
+            }
+        }
+
+        // `smoltcp` durum makinesini çalıştır, soket <-> dış TCP pompasını çevir ve TX paketlerini `utun`'a yaz
+        let poll_time = smol_now(started_at);
+        iface.poll(poll_time, &mut device, &mut sockets);
+        pump_tcp_bridges(&mut sockets, &mut bridges, &mut tuple_index, &counters);
+        iface.poll(smol_now(started_at), &mut device, &mut sockets);
+
+        while let Some(tx_pkt) = device.tx_queue.pop_front() {
+            let _ = utun_io.write_ipv4_packet(&tx_pkt).await;
+        }
+    }
+
+    // Temiz kapanış: tüm aktif dış görevleri sonlandır
+    udp_bridge.shutdown_all();
+    for (_, bridge) in bridges.drain() {
+        bridge.task.abort();
+    }
+    counters.tcp_connections_active.store(0, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_prepare_tcp_listener(
+    pkt: &[u8],
+    fake_ip_table: &FakeIpTable,
+    split_mode: ClientHelloSplitMode,
+    counters: &TunnelCounters,
+    downlink_tx: &mpsc::Sender<DownlinkEvent>,
+    sockets: &mut SocketSet<'static>,
+    bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
+    tuple_index: &mut HashMap<TcpFourTuple, SocketHandle>,
+) {
+    let Some((tuple, is_pure_syn)) = parse_ipv4_tcp_syn(pkt) else {
+        return;
+    };
+    if !is_pure_syn {
+        return;
+    }
+    if tuple_index.contains_key(&tuple) || bridges.len() >= MAX_CONCURRENT_TCP_CONNS {
+        return;
+    }
+
+    // Yalnızca aktif kapı profilinin Fake-IP'lerini kabul et!
+    let Some(entry) = fake_ip_table.lookup_by_fake_ip(tuple.dst_ip) else {
+        return;
+    };
+
+    let rx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_SOCKET_BUFFER_SIZE]);
+    let tx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_SOCKET_BUFFER_SIZE]);
+    let mut sock = TcpSocket::new(rx_buf, tx_buf);
+    sock.set_nagle_enabled(false);
+    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+
+    let listen_ep = IpListenEndpoint {
+        addr: Some(IpAddress::Ipv4(tuple.dst_ip)),
+        port: tuple.dst_port,
+    };
+    if sock.listen(listen_ep).is_err() {
+        return;
+    }
+
+    let handle = sockets.add(sock);
+    let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(64);
+
+    let params = OutboundTcpParams {
+        handle,
+        domain: entry.domain,
+        real_ips: entry.real_ips,
+        dst_port: tuple.dst_port,
+        split_mode,
+        bytes_uplink: Arc::clone(&counters.bytes_uplink),
+        bytes_downlink: Arc::clone(&counters.bytes_downlink),
+    };
+
+    let task = tokio::spawn(run_outbound_tcp_bridge(
+        params,
+        uplink_rx,
+        downlink_tx.clone(),
+    ));
+
+    counters
+        .tcp_connections_opened
+        .fetch_add(1, Ordering::Relaxed);
+    counters
+        .tcp_connections_active
+        .store(u64::try_from(bridges.len() + 1).unwrap_or(0), Ordering::Relaxed);
+
+    tuple_index.insert(tuple, handle);
+    bridges.insert(
+        handle,
+        ActiveTcpBridge {
+            tuple,
+            uplink_tx: Some(uplink_tx),
+            pending_downlink: VecDeque::new(),
+            remote_eof: false,
+            task,
+        },
+    );
+}
+
+fn apply_downlink_event(
+    event: DownlinkEvent,
+    sockets: &mut SocketSet<'static>,
+    bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
+) {
+    match event {
+        DownlinkEvent::Data { handle, bytes } => {
+            if let Some(bridge) = bridges.get_mut(&handle) {
+                bridge.pending_downlink.extend(bytes);
+            }
+        }
+        DownlinkEvent::Eof { handle } => {
+            if let Some(bridge) = bridges.get_mut(&handle) {
+                bridge.remote_eof = true;
+            }
+        }
+        DownlinkEvent::Abort { handle } => {
+            if bridges.contains_key(&handle) {
+                let sock = sockets.get_mut::<TcpSocket>(handle);
+                sock.abort();
+            }
+        }
+    }
+}
+
+fn pump_tcp_bridges(
+    sockets: &mut SocketSet<'static>,
+    bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
+    tuple_index: &mut HashMap<TcpFourTuple, SocketHandle>,
+    counters: &TunnelCounters,
+) {
+    let mut to_remove = Vec::new();
+    let handles: Vec<SocketHandle> = bridges.keys().copied().collect();
+
+    for handle in handles {
+        let Some(bridge) = bridges.get_mut(&handle) else {
+            continue;
+        };
+        let sock = sockets.get_mut::<TcpSocket>(handle);
+
+        // 1. Uplink: smoltcp RX -> dış TCP kanalı (geri basınçlı!)
+        while sock.can_recv() {
+            let Some(ref tx) = bridge.uplink_tx else {
+                break;
+            };
+            let Ok(permit) = tx.try_reserve() else {
+                // Kanal dolu -> smoltcp RX tamponunda bırak, TCP penceresi doğal olarak daralsın
+                break;
+            };
+            let mut chunk = Vec::new();
+            let _ = sock.recv(|data| {
+                let take = data.len().min(16_384);
+                chunk.extend_from_slice(&data[..take]);
+                (take, ())
+            });
+            if chunk.is_empty() {
+                break;
+            }
+            permit.send(chunk);
+        }
+
+        // İstemci tarafı FIN gönderdiyse ve RX boşsa dış TCP'ye yarı-kapanış (EOF) bildir
+        if matches!(
+            sock.state(),
+            TcpState::CloseWait | TcpState::LastAck | TcpState::Closing | TcpState::TimeWait
+        ) && !sock.can_recv()
+        {
+            bridge.uplink_tx = None;
+        }
+
+        // 2. Downlink: dış TCP kuyruğu -> smoltcp TX
+        while sock.can_send() && !bridge.pending_downlink.is_empty() {
+            let (front, _) = bridge.pending_downlink.as_slices();
+            if front.is_empty() {
+                break;
+            }
+            match sock.send_slice(front) {
+                Ok(0) | Err(_) => break,
+                Ok(sent) => {
+                    bridge.pending_downlink.drain(..sent);
+                }
+            }
+        }
+
+        if bridge.remote_eof && bridge.pending_downlink.is_empty() && sock.may_send() {
+            sock.close();
+        }
+
+        if sock.state() == TcpState::Closed {
+            to_remove.push(handle);
+        }
+    }
+
+    for handle in to_remove {
+        if let Some(bridge) = bridges.remove(&handle) {
+            tuple_index.remove(&bridge.tuple);
+            bridge.task.abort();
+        }
+        sockets.remove(handle);
+    }
+
+    counters
+        .tcp_connections_active
+        .store(u64::try_from(bridges.len()).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// Ham IPv4 + TCP paketinden 4-demeti ve saf `SYN` (`SYN=1, ACK=0`) bayrağını çıkarır.
+pub fn parse_ipv4_tcp_syn(packet: &[u8]) -> Option<(TcpFourTuple, bool)> {
+    if packet.len() < 40 {
+        return None;
+    }
+    if (packet[0] >> 4) != 4 || packet[9] != 6 {
+        return None;
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    if ihl < 20 || packet.len() < ihl + 20 {
+        return None;
+    }
+
+    let src_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let dst_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let tcp = &packet[ihl..];
+    let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    let flags = tcp[13];
+    let is_pure_syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
+
+    Some((
+        TcpFourTuple {
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+        },
+        is_pure_syn,
+    ))
+}
+
+fn smol_now(started_at: Instant) -> SmolInstant {
+    let micros = i64::try_from(started_at.elapsed().as_micros()).unwrap_or(i64::MAX);
+    SmolInstant::from_micros(micros)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_tcp_pure_syn_and_ignores_syn_ack() {
+        let mut pkt = vec![0_u8; 40];
+        pkt[0] = 0x45; // IPv4, IHL=20
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[198, 18, 0, 1]);
+        pkt[16..20].copy_from_slice(&[198, 18, 0, 16]);
+        pkt[20..22].copy_from_slice(&54321_u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443_u16.to_be_bytes());
+        pkt[33] = 0x02; // SYN only
+
+        let parsed = parse_ipv4_tcp_syn(&pkt);
+        assert_eq!(
+            parsed,
+            Some((
+                TcpFourTuple {
+                    src_ip: Ipv4Addr::new(198, 18, 0, 1),
+                    src_port: 54321,
+                    dst_ip: Ipv4Addr::new(198, 18, 0, 16),
+                    dst_port: 443,
+                },
+                true
+            ))
+        );
+
+        pkt[33] = 0x12; // SYN + ACK
+        assert_eq!(parse_ipv4_tcp_syn(&pkt).map(|(_, syn)| syn), Some(false));
+    }
+}
