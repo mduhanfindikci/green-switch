@@ -1,0 +1,57 @@
+name: CI (macOS Apple Silicon)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-macos-arm64:
+    name: Clippy, Tests, Security & SPDX Audit
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy check (zero warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full workspace unit tests
+        run: cargo test
+
+      - name: Audit SPDX licenses (zero copyleft/proprietary)
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--filter-platform", "aarch64-apple-darwin", "--format-version", "1"
+          ]))
+          pkgs = [p for p in meta["packages"] if not p["id"].startswith("path+")]
+          bad = [
+              (p["name"], p.get("license"))
+              for p in pkgs
+              if not p.get("license") or any(k in (p.get("license") or "") for k in ["GPL", "LGPL", "AGPL", "SSPL", "BUSL"])
+          ]
+          print(f"Audited {len(pkgs)} macOS arm64 third-party crates.")
+          if bad:
+              print("FORBIDDEN LICENSES FOUND:", bad)
+              sys.exit(1)
+          PY
+
+      - name: Audit zero external URLs in UI
+        run: |
+          if grep -rnE "https?://" apps/yesil-anahtar/ui/; then
+            echo "ERROR: External URL found in UI assets!"
+            exit 1
+          fi
+          echo "UI external URL audit passed (0 external URLs)."

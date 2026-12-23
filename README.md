@@ -20,7 +20,7 @@ macOS Apple Silicon (`aarch64-apple-darwin`) için Rust + Tauri v2 tabanlı, aç
 - [x] **Aşama 3:** Atomik ağ yedekleme, çökme/uyku geri yükleme ve kalıntısız tek tıkla kaldırma motoru (`green-switch-netguard` + `green-switch-guard`)
 - [x] **Aşama 4:** Çekirdek yönlendirme motoru (MVP Kapısı: Discord Yazı + Ses/UDP — `green-switch-engine`)
 - [x] **Aşama 5:** Sade macOS menü bar arayüzü (Tauri v2, sıfır Node.js, yetki ayrıştırılmış yardımcı — `yesil-anahtar` + `green-switch-helper`)
-- [ ] **Aşama 6:** Güvenlik denetimi, SHA-256 doğrulama ve bireysel dağıtım
+- [x] **Aşama 6:** Güvenlik denetimi ([docs/security-audit.md](docs/security-audit.md)), Release `YesilAnahtar.app` paketleme, SHA-256 doğrulama ve bireysel dağıtım rehberi ([docs/distribution.md](docs/distribution.md))
 
 ## Aşama 2 — Salt Okunur Teşhis Aracını Çalıştırma
 
@@ -51,6 +51,14 @@ cargo build -p green-switch-helper -p green-switch-app
 ```
 
 *(Arayüz standart kullanıcı yetkisiyle çalışır; yalnızca kapıyı açtığınızda macOS yönetici onayıyla minimal `green-switch-helper` başlatılır. Uygulamadan çıktığınızda yardımcı da otomatik kapanır ve ağı ilk haline döndürür.)*
+
+## Aşama 6 — Release `YesilAnahtar.app` Paketleme ve SHA-256 Doğrulama
+
+```zsh
+./scripts/package-macos-arm64.sh
+```
+
+Ayrıntılı güvenlik denetim raporu için [docs/security-audit.md](docs/security-audit.md), ücretsiz kaynak koddan derleme ve ileride Apple Developer ID/Notarization adımları için [docs/distribution.md](docs/distribution.md) dosyasına bakın.
 
 ## Lisans
 

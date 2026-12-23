@@ -17,8 +17,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const UTUN_MTU: usize = 1500;
-const TCP_SOCKET_BUFFER_SIZE: usize = 65_536;
+/// 256 KiB TCP penceresi: 50 ms RTT'de akıcı Discord ekran paylaşımı ve hızlı CDN indirmesi (~40+ Mbps).
+const TCP_SOCKET_BUFFER_SIZE: usize = 262_144;
 const MAX_CONCURRENT_TCP_CONNS: usize = 512;
+const UTUN_RX_BATCH_SIZE: usize = 32;
+/// Yarı açık (Listen/SynReceived) kalan soketler için temizleme süresi.
+const HALF_OPEN_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const IN_TUNNEL_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const IN_TUNNEL_DNS_PORT: u16 = 53;
 
@@ -103,6 +107,7 @@ pub struct TcpFourTuple {
 
 struct ActiveTcpBridge {
     tuple: TcpFourTuple,
+    created_at: Instant,
     uplink_tx: Option<mpsc::Sender<Vec<u8>>>,
     pending_downlink: VecDeque<u8>,
     remote_eof: bool,
@@ -151,6 +156,8 @@ pub async fn run_utun_tunnel(
     let mut cleanup_tick = tokio::time::interval(Duration::from_secs(15));
     cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(UTUN_RX_BATCH_SIZE);
+
     loop {
         let now = smol_now(started_at);
         let poll_delay = iface.poll_delay(now, &sockets);
@@ -167,61 +174,65 @@ pub async fn run_utun_tunnel(
             }
         };
 
+        rx_batch.clear();
+
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
             }
-            read_res = utun_io.read_ipv4_packet() => {
-                let Ok(Some(pkt)) = read_res else {
-                    continue;
-                };
-                if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+            read_res = utun_io.read_ipv4_batch(&mut rx_batch, UTUN_RX_BATCH_SIZE) => {
+                if read_res.is_err() {
                     continue;
                 }
-                match pkt[9] {
-                    // TCP
-                    6 => {
-                        maybe_prepare_tcp_listener(
-                            &pkt,
-                            &fake_ip_table,
-                            split_mode,
-                            &counters,
-                            &downlink_tx,
-                            &mut sockets,
-                            &mut bridges,
-                            &mut tuple_index,
-                        );
-                        device.rx_queue.push_back(pkt);
+                for pkt in rx_batch.drain(..) {
+                    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+                        continue;
                     }
-                    // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> NAT köprüsü
-                    17 => {
-                        if let Some(parsed) = parse_ipv4_udp(&pkt)
-                            && parsed.dst_ip == IN_TUNNEL_DNS_IP
-                            && parsed.dst_port == IN_TUNNEL_DNS_PORT
-                        {
-                            let ctx = Arc::clone(&dns_ctx);
-                            let reply_tx = udp_reply_tx.clone();
-                            tokio::spawn(async move {
-                                if let Some(dns_reply) =
-                                    handle_dns_wire_packet(&parsed.payload, &ctx).await
-                                    && let Some(ip_reply) = build_ipv4_udp_packet(
-                                        parsed.dst_ip,
-                                        parsed.dst_port,
-                                        parsed.src_ip,
-                                        parsed.src_port,
-                                        &dns_reply,
-                                    )
-                                {
-                                    let _ = reply_tx.send(ip_reply).await;
-                                }
-                            });
-                        } else {
-                            udp_bridge.handle_uplink_packet(&pkt).await;
+                    match pkt[9] {
+                        // TCP
+                        6 => {
+                            maybe_prepare_tcp_listener(
+                                &pkt,
+                                &fake_ip_table,
+                                split_mode,
+                                &counters,
+                                &downlink_tx,
+                                &mut sockets,
+                                &mut bridges,
+                                &mut tuple_index,
+                            );
+                            device.rx_queue.push_back(pkt);
                         }
+                        // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> NAT köprüsü
+                        17 => {
+                            if let Some(parsed) = parse_ipv4_udp(&pkt)
+                                && parsed.dst_ip == IN_TUNNEL_DNS_IP
+                                && parsed.dst_port == IN_TUNNEL_DNS_PORT
+                            {
+                                let ctx = Arc::clone(&dns_ctx);
+                                let reply_tx = udp_reply_tx.clone();
+                                tokio::spawn(async move {
+                                    if let Some(dns_reply) =
+                                        handle_dns_wire_packet(&parsed.payload, &ctx).await
+                                        && let Some(ip_reply) = build_ipv4_udp_packet(
+                                            parsed.dst_ip,
+                                            parsed.dst_port,
+                                            parsed.src_ip,
+                                            parsed.src_port,
+                                            &dns_reply,
+                                        )
+                                    {
+                                        let _ = reply_tx.send(ip_reply).await;
+                                    }
+                                });
+                            } else {
+                                udp_bridge.handle_uplink_packet(&pkt).await;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             Some(dl_event) = downlink_rx.recv() => {
@@ -233,10 +244,14 @@ pub async fn run_utun_tunnel(
             }
             Some(udp_reply_pkt) = udp_reply_rx.recv() => {
                 let _ = utun_io.write_ipv4_packet(&udp_reply_pkt).await;
+                while let Ok(more_pkt) = udp_reply_rx.try_recv() {
+                    let _ = utun_io.write_ipv4_packet(&more_pkt).await;
+                }
             }
             _ = timer_fut => {}
             _ = cleanup_tick.tick() => {
                 udp_bridge.reap_idle_flows();
+                reap_stale_half_open_tcp(&mut sockets, &mut bridges, &mut tuple_index, &counters);
             }
         }
 
@@ -330,12 +345,50 @@ fn maybe_prepare_tcp_listener(
         handle,
         ActiveTcpBridge {
             tuple,
+            created_at: Instant::now(),
             uplink_tx: Some(uplink_tx),
             pending_downlink: VecDeque::new(),
             remote_eof: false,
             task,
         },
     );
+}
+
+/// 15 saniyeden uzun süre yarı açık (Listen/SynReceived) kalan soketleri temizleyerek
+/// bağlantı tablosunun gereksiz dolmasını önler.
+fn reap_stale_half_open_tcp(
+    sockets: &mut SocketSet<'static>,
+    bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
+    tuple_index: &mut HashMap<TcpFourTuple, SocketHandle>,
+    counters: &TunnelCounters,
+) {
+    let stale: Vec<SocketHandle> = bridges
+        .iter()
+        .filter_map(|(&handle, bridge)| {
+            if bridge.created_at.elapsed() < HALF_OPEN_TCP_TIMEOUT {
+                return None;
+            }
+            let state = sockets.get::<TcpSocket>(handle).state();
+            if matches!(state, TcpState::Listen | TcpState::SynReceived) {
+                Some(handle)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for handle in stale {
+        sockets.get_mut::<TcpSocket>(handle).abort();
+        if let Some(bridge) = bridges.remove(&handle) {
+            tuple_index.remove(&bridge.tuple);
+            bridge.task.abort();
+        }
+        sockets.remove(handle);
+    }
+
+    counters
+        .tcp_connections_active
+        .store(u64::try_from(bridges.len()).unwrap_or(0), Ordering::Relaxed);
 }
 
 fn apply_downlink_event(

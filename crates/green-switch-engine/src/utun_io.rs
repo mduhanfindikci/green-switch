@@ -82,6 +82,42 @@ impl AsyncUtunIo {
         }
     }
 
+    /// `utun` üzerinden bekleyen en fazla `max_packets` IPv4 paketini tek uyanışta toplu okur
+    /// (yüksek bant genişliğinde kqueue/syscall ve `smoltcp` poll yükünü belirgin azaltır).
+    pub async fn read_ipv4_batch(&self, out: &mut Vec<Vec<u8>>, max_packets: usize) -> io::Result<()> {
+        let limit = max_packets.max(1);
+        let mut raw = [0_u8; MAX_PACKET_SIZE];
+
+        // İlk paketi bekle (boşta kqueue ile %0 CPU)
+        loop {
+            let mut guard = self.inner.readable().await?;
+            match guard.try_io(|inner| read_fd_once(inner.get_ref().as_raw_fd(), &mut raw)) {
+                Ok(Ok(n)) => {
+                    if n > 4 && raw[0..4] == UTUN_IPV4_HEADER {
+                        out.push(raw[4..n].to_vec());
+                    }
+                    // Çekirdek kuyruğunda hâlâ hazır olan paketleri beklemeden (non-blocking) topla
+                    while out.len() < limit {
+                        match read_fd_once(self.inner.get_ref().as_raw_fd(), &mut raw) {
+                            Ok(m) if m > 4 && raw[0..4] == UTUN_IPV4_HEADER => {
+                                out.push(raw[4..m].to_vec());
+                            }
+                            Ok(_) => continue,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    return Ok(());
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
     /// Ham bir IPv4 paketini 4 baytlık macOS `AF_INET` başlığı ekleyerek `utun` arayüzüne yazar.
     pub async fn write_ipv4_packet(&self, ipv4_packet: &[u8]) -> io::Result<()> {
         if ipv4_packet.is_empty() || ipv4_packet.len() + 4 > MAX_PACKET_SIZE {

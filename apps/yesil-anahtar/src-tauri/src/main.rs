@@ -22,7 +22,7 @@ use prefs::{load_preferences, save_preferences};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::Mutex;
 use tray::{TrayVisualState, set_tray_visual_state, setup_tray, toggle_main_window};
 
@@ -651,6 +651,9 @@ async fn execute_uninstall(
         guard.active_door_id = None;
         guard.lease_status = None;
         guard.stats = None;
+        guard.last_error_tr = None;
+        // Bellek içi tercihleri de temiz sıfır duruma al (diske yeniden yazılmaz!)
+        guard.preferences = UserPreferences::default_mvp();
         guard.visual_state = TrayVisualState::Gray;
     }
     emit_state_update(&app, &state).await;
@@ -668,6 +671,7 @@ fn main() {
     let shared_state = AppState::new();
     let state_for_setup = shared_state.clone();
     let state_for_menu = shared_state.clone();
+    let state_for_exit = shared_state.clone();
 
     let app_result = tauri::Builder::default()
         .manage(shared_state)
@@ -680,7 +684,8 @@ fn main() {
 
             setup_tray(app.handle())?;
 
-            // Arka plan gözlemcisi: "Sadece Discord açıkken çalıştır" + canlı sayaç yenileme
+            // Pil dostu arka plan gözlemcisi: pencere gizli, kapı kapalı ve otomatik algılama
+            // kapalıyken hiçbir sistem çağrısı yapmaz (%0 CPU / maksimum M4 pil ömrü).
             let bg_handle = app.handle().clone();
             let bg_state = state_for_setup.clone();
             tauri::async_runtime::spawn(async move {
@@ -688,10 +693,22 @@ fn main() {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    let is_busy = {
-                        bg_state.inner.lock().await.visual_state == TrayVisualState::Yellow
+                    let window_visible = bg_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    let (is_busy, should_poll) = {
+                        let guard = bg_state.inner.lock().await;
+                        let busy = guard.visual_state == TrayVisualState::Yellow;
+                        let any_auto = guard
+                            .preferences
+                            .doors
+                            .iter()
+                            .any(|d| d.enabled && d.only_when_app_running);
+                        let active = guard.active_door_id.is_some();
+                        (busy, window_visible || any_auto || active)
                     };
-                    if !is_busy {
+                    if !is_busy && should_poll {
                         let _ = reconcile_engine(&bg_handle, &bg_state, false).await;
                     }
                 }
@@ -751,7 +768,19 @@ fn main() {
         .build(tauri::generate_context!());
 
     match app_result {
-        Ok(app) => app.run(|_app_handle, _event| {}),
+        Ok(app) => app.run(move |_app_handle, event| {
+            // Cmd+Q veya macOS oturum kapatma anında yardımcıyı anında kapat ve ağı geri yükle
+            if matches!(event, RunEvent::Exit) {
+                let helper = state_for_exit.helper.clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        helper.send(&HelperRequest::ShutdownHelper),
+                    )
+                    .await;
+                });
+            }
+        }),
         Err(err) => {
             eprintln!("Yeşil Anahtar başlatılamadı: {err}");
         }
