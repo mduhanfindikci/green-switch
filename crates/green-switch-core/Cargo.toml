@@ -1,0 +1,25 @@
+[package]
+name = "green-switch-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Yeşil Anahtar çekirdek kütüphanesi: kapı profilleri, bellek içi günlük ve salt okunur teşhis motoru"
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hickory-proto.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
