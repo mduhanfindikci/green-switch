@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "default",
+  "description": "Yeşil Anahtar en az yetkili (least-privilege) arayüz izinleri",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

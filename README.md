@@ -19,7 +19,7 @@ macOS Apple Silicon (`aarch64-apple-darwin`) için Rust + Tauri v2 tabanlı, aç
 - [x] **Aşama 2:** Salt okunur teşhis aracı (sisteme dokunmadan DNS, TCP/TLS SNI, yerel DPI parçalama ve UDP/STUN ölçümü)
 - [x] **Aşama 3:** Atomik ağ yedekleme, çökme/uyku geri yükleme ve kalıntısız tek tıkla kaldırma motoru (`green-switch-netguard` + `green-switch-guard`)
 - [x] **Aşama 4:** Çekirdek yönlendirme motoru (MVP Kapısı: Discord Yazı + Ses/UDP — `green-switch-engine`)
-- [ ] **Aşama 5:** Sade macOS menü bar arayüzü (Tauri v2)
+- [x] **Aşama 5:** Sade macOS menü bar arayüzü (Tauri v2, sıfır Node.js, yetki ayrıştırılmış yardımcı — `yesil-anahtar` + `green-switch-helper`)
 - [ ] **Aşama 6:** Güvenlik denetimi, SHA-256 doğrulama ve bireysel dağıtım
 
 ## Aşama 2 — Salt Okunur Teşhis Aracını Çalıştırma
@@ -42,6 +42,15 @@ Belirli bir canlı Discord ses sunucusu (IP:Port) için UDP IP Discovery testi:
 ```zsh
 cargo run -p green-switch-diag -- --voice-udp 66.22.244.12:50012
 ```
+
+## Aşama 5 — Menü Bar Uygulamasını Çalıştırma (Sıfır Node.js / Saf Rust + Tauri v2)
+
+```zsh
+cargo build -p green-switch-helper -p green-switch-app
+./target/debug/yesil-anahtar
+```
+
+*(Arayüz standart kullanıcı yetkisiyle çalışır; yalnızca kapıyı açtığınızda macOS yönetici onayıyla minimal `green-switch-helper` başlatılır. Uygulamadan çıktığınızda yardımcı da otomatik kapanır ve ağı ilk haline döndürür.)*
 
 ## Lisans
 

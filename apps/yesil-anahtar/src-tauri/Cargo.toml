@@ -1,0 +1,29 @@
+[package]
+name = "green-switch-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Yeşil Anahtar — macOS Apple Silicon için sade Tauri v2 menü bar arayüzü"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "yesil-anahtar"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+green-switch-core = { path = "../../../crates/green-switch-core" }
+green-switch-engine = { path = "../../../crates/green-switch-engine" }
+green-switch-helper = { path = "../../../crates/green-switch-helper" }
+green-switch-netguard = { path = "../../../crates/green-switch-netguard" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio.workspace = true

@@ -33,7 +33,7 @@ pub use snapshot::{NetworkBaselineSnapshot, capture_network_baseline};
 pub use transparency::{SystemDiffReport, compute_system_diff};
 pub use uninstall::{
     ArtifactKind, UninstallArtifact, UninstallEngine, UninstallExecutionReport, UninstallOptions,
-    UninstallPlan, ZeroResidueProof,
+    UninstallPlan, UninstallRoots, ZeroResidueProof,
 };
 
 /// Yeşil Anahtar'ın tüm sistem bileşenleri için sabit ters-alan-adı tanımlayıcısı.

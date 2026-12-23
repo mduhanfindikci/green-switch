@@ -7,6 +7,8 @@ members = [
     "crates/green-switch-guard-cli",
     "crates/green-switch-engine",
     "crates/green-switch-engine-cli",
+    "crates/green-switch-helper",
+    "apps/yesil-anahtar/src-tauri",
 ]
 
 [workspace.package]

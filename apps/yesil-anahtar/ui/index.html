@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yeşil Anahtar</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Üst macOS sürükleme başlığı -->
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <span id="status-dot" class="status-dot dot-gray" aria-hidden="true"></span>
+        <span class="brand-name" data-tauri-drag-region>Yeşil Anahtar</span>
+      </div>
+      <button id="btn-quit" class="icon-btn" title="Yeşil Anahtar'dan Çık" aria-label="Çıkış">
+        Çıkış
+      </button>
+    </header>
+
+    <!-- ANA PANEL (Maksimum 3 Katman) -->
+    <main id="view-main" class="view active">
+      <!-- KATMAN 1: Büyük Tek Anahtar ve Sade Durum -->
+      <section class="hero-card" aria-live="polite">
+        <button id="master-btn" class="master-switch state-gray" type="button" aria-pressed="false">
+          <span class="switch-ring">
+            <svg class="key-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="7.5" cy="12" r="4.5"></circle>
+              <path d="M12 12h9"></path>
+              <path d="M17 12v3"></path>
+              <path d="M20 12v2.2"></path>
+            </svg>
+          </span>
+          <span id="master-btn-label" class="switch-label">Aç</span>
+        </button>
+
+        <h1 id="status-headline" class="status-headline">Yeşil Anahtar kapalı.</h1>
+        <p id="status-subtext" class="status-subtext">
+          Tüm bağlantılarınız normal yolundan akıyor.
+        </p>
+
+        <!-- Korkutmayan Hata Şeridi + Tek Tık Geri Yükleme -->
+        <div id="error-banner" class="error-banner hidden" role="alert">
+          <p id="error-text" class="error-text"></p>
+          <button id="btn-restore-inline" class="btn-restore" type="button">
+            Ağı İlk Haline Döndür
+          </button>
+        </div>
+      </section>
+
+      <!-- KATMAN 2: Sade Kapı / Profil Listesi -->
+      <section class="doors-section" aria-label="Kapı Listesi">
+        <div class="section-header">
+          <span class="section-title">Kapılar</span>
+          <span class="trust-pill" title="Hiçbir şifre veya mesaj içeriği okunmaz">
+            Sıfır VPN · Sıfır Kök Sertifika
+          </span>
+        </div>
+
+        <div id="doors-list" class="doors-list">
+          <!-- JS tarafından gömülü kapı profilleriyle doldurulur -->
+        </div>
+      </section>
+
+      <!-- KATMAN 3: Güven & Kontrol Çubuğu -->
+      <footer class="control-bar" aria-label="Güven ve Kontrol">
+        <button id="btn-test" class="control-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+          </svg>
+          <span>Bağlantıyı Test Et</span>
+        </button>
+
+        <button id="btn-diff" class="control-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          </svg>
+          <span>Neler Değişti?</span>
+        </button>
+
+        <button id="btn-uninstall" class="control-btn danger-subtle" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+            <path d="M10 11v6"></path>
+            <path d="M14 11v6"></path>
+          </svg>
+          <span>Tamamen Kaldır</span>
+        </button>
+      </footer>
+    </main>
+
+    <!-- ALT EKRAN: BAĞLANTIYI TEST ET -->
+    <section id="view-test" class="view sheet">
+      <div class="sheet-header">
+        <button class="back-btn" data-back type="button">← Geri</button>
+        <h2>Bağlantı Testi</h2>
+        <button id="btn-retest" class="small-action-btn" type="button">Tekrar Test Et</button>
+      </div>
+      <div id="test-content" class="sheet-body"></div>
+    </section>
+
+    <!-- ALT EKRAN: NELER DEĞİŞTİ? -->
+    <section id="view-diff" class="view sheet">
+      <div class="sheet-header">
+        <button class="back-btn" data-back type="button">← Geri</button>
+        <h2>Neler Değişti?</h2>
+        <button id="btn-diff-restore" class="small-action-btn" type="button">İlk Haline Döndür</button>
+      </div>
+      <div id="diff-content" class="sheet-body"></div>
+    </section>
+
+    <!-- ALT EKRAN: TAMAMEN KALDIR -->
+    <section id="view-uninstall" class="view sheet">
+      <div class="sheet-header">
+        <button class="back-btn" data-back type="button">← Geri</button>
+        <h2>Tamamen Kaldır</h2>
+        <span></span>
+      </div>
+      <div id="uninstall-content" class="sheet-body"></div>
+    </section>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

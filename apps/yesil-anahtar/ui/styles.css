@@ -1,0 +1,610 @@
+:root {
+  --bg: #f6f8f7;
+  --surface: #ffffff;
+  --surface-muted: #eef2f0;
+  --border: rgba(15, 23, 42, 0.09);
+  --text: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --gray: #64748b;
+  --yellow: #d97706;
+  --green: #16a34a;
+  --green-soft: rgba(22, 163, 74, 0.12);
+  --yellow-soft: rgba(217, 119, 6, 0.12);
+  --red: #dc2626;
+  --red-soft: rgba(220, 38, 38, 0.1);
+
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 9px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111614;
+    --surface: #1a211e;
+    --surface-muted: #222b27;
+    --border: rgba(255, 255, 255, 0.09);
+    --text: #f1f5f3;
+    --text-secondary: #b5c3bc;
+    --text-muted: #8a9b92;
+
+    --gray: #94a3b8;
+    --yellow: #f59e0b;
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.16);
+    --yellow-soft: rgba(245, 158, 11, 0.16);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* Üst Çubuk (macOS trafik ışıkları için sol boşluklu) */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 8px 76px;
+  min-height: 40px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.brand-name {
+  font-weight: 650;
+  font-size: 13.5px;
+  letter-spacing: -0.01em;
+}
+
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.dot-gray {
+  background: var(--gray);
+}
+.dot-yellow {
+  background: var(--yellow);
+  box-shadow: 0 0 0 4px var(--yellow-soft);
+}
+.dot-green {
+  background: var(--green);
+  box-shadow: 0 0 0 4px var(--green-soft);
+}
+.dot-red {
+  background: var(--red);
+  box-shadow: 0 0 0 4px var(--red-soft);
+}
+
+.icon-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+/* Görünümler */
+.view {
+  display: none;
+  flex: 1;
+  flex-direction: column;
+  padding: 6px 16px 14px;
+  gap: 14px;
+  overflow: hidden;
+}
+
+.view.active {
+  display: flex;
+}
+
+/* KATMAN 1: Hero Anahtar */
+.hero-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 20px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.master-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: 999px;
+  padding: 8px 24px 8px 10px;
+  background: var(--surface-muted);
+  color: var(--text);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.master-switch:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.master-switch:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.switch-ring {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--gray);
+  color: #ffffff;
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.key-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.switch-label {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.master-switch.state-green {
+  background: var(--green-soft);
+  border-color: var(--green);
+}
+
+.master-switch.state-green .switch-ring {
+  background: var(--green);
+  box-shadow: 0 0 0 6px var(--green-soft);
+}
+
+.master-switch.state-yellow {
+  background: var(--yellow-soft);
+  border-color: var(--yellow);
+}
+
+.master-switch.state-yellow .switch-ring {
+  background: var(--yellow);
+}
+
+.master-switch.state-red {
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+
+.master-switch.state-red .switch-ring {
+  background: var(--red);
+}
+
+.status-headline {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin-top: 2px;
+}
+
+.status-subtext {
+  font-size: 12.2px;
+  color: var(--text-secondary);
+  max-width: 310px;
+}
+
+.error-banner {
+  width: 100%;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--red-soft);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.error-banner.hidden {
+  display: none;
+}
+
+.error-text {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.btn-restore {
+  align-self: center;
+  background: var(--surface);
+  color: var(--red);
+  border: 1px solid var(--red);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-restore:hover {
+  background: var(--red);
+  color: #ffffff;
+}
+
+/* KATMAN 2: Kapılar */
+.doors-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.section-title {
+  font-size: 11.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.trust-pill {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--green);
+  background: var(--green-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.doors-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.door-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.door-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.door-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.door-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.door-title {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.app-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.app-badge.running {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.door-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Native tarzı sade aç/kapa anahtarı */
+.toggle {
+  position: relative;
+  display: inline-block;
+  width: 42px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.toggle input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.toggle-slider {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  transition: background-color 0.2s ease;
+}
+
+.toggle-slider::before {
+  content: "";
+  position: absolute;
+  height: 18px;
+  width: 18px;
+  left: 2px;
+  top: 2px;
+  background: #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  transition: transform 0.2s ease;
+}
+
+.toggle input:checked + .toggle-slider {
+  background: var(--green);
+  border-color: var(--green);
+}
+
+.toggle input:checked + .toggle-slider::before {
+  transform: translateX(18px);
+}
+
+.door-auto-row {
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.2px;
+  color: var(--text);
+}
+
+.checkbox-row input {
+  accent-color: var(--green);
+  width: 14px;
+  height: 14px;
+}
+
+.hint-text {
+  font-size: 11.2px;
+  color: var(--text-muted);
+  padding-left: 22px;
+}
+
+/* KATMAN 3: Güven & Kontrol Çubuğu */
+.control-bar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.control-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 10px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font-size: 11.3px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.control-btn svg {
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+}
+
+.control-btn:hover {
+  background: var(--surface-muted);
+}
+
+.control-btn.danger-subtle:hover {
+  border-color: rgba(220, 38, 38, 0.35);
+  color: var(--red);
+}
+
+.control-btn.danger-subtle:hover svg {
+  color: var(--red);
+}
+
+/* Alt Ekranlar (Sheet) */
+.sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sheet-header h2 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.back-btn,
+.small-action-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.back-btn:hover,
+.small-action-btn:hover {
+  background: var(--surface-muted);
+}
+
+.sheet-body {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.info-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.info-card h3 {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.info-card p,
+.info-card li {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.clean-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.clean-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.badge-ok {
+  color: var(--green);
+  font-weight: 650;
+}
+
+.badge-warn {
+  color: var(--yellow);
+  font-weight: 650;
+}
+
+.badge-err {
+  color: var(--red);
+  font-weight: 650;
+}
+
+.mono-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--text-secondary);
+}
+
+.primary-danger-btn {
+  width: 100%;
+  background: var(--red);
+  color: #ffffff;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.primary-danger-btn:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+
+.primary-danger-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.loading-box {
+  text-align: center;
+  padding: 28px 14px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
