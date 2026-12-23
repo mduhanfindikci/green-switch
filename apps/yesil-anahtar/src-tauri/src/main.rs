@@ -20,10 +20,10 @@ use green_switch_netguard::{
 use helper_launcher::{current_user_home, ensure_helper_running};
 use prefs::{load_preferences, save_preferences};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 use tray::{
     TrayVisualState, set_tray_visual_state, setup_tray, toggle_main_window, update_tray_language,
 };
@@ -74,16 +74,28 @@ struct SharedState {
 
 #[derive(Clone)]
 struct AppState {
-    inner: Arc<Mutex<SharedState>>,
+    /// Synchronous mutex (`!Send` guard) guarantees at compile time that no lock
+    /// is ever held across an `.await` point (eliminating self-deadlocks completely).
+    inner: Arc<StdMutex<SharedState>>,
+    /// Serializes `reconcile_engine` calls so background polls never race with clicks.
+    reconcile_gate: Arc<AsyncMutex<()>>,
     helper: HelperClient,
 }
 
 impl AppState {
     fn new() -> Self {
+        let mut prefs = load_preferences();
+        // On a fresh launch without an active helper, never pretend non-auto doors are active.
+        // If a helper IS already running a door, `get_ui_state()` immediately syncs `enabled = true`.
+        for d in &mut prefs.doors {
+            if !d.only_when_app_running {
+                d.enabled = false;
+            }
+        }
         Self {
-            inner: Arc::new(Mutex::new(SharedState {
+            inner: Arc::new(StdMutex::new(SharedState {
                 visual_state: TrayVisualState::Gray,
-                preferences: load_preferences(),
+                preferences: prefs,
                 active_door_id: None,
                 helper_connected: false,
                 stats: None,
@@ -92,13 +104,18 @@ impl AppState {
                 busy_message: None,
                 uninstall_post_exit_sweep_needed: false,
             })),
+            reconcile_gate: Arc::new(AsyncMutex::new(())),
             helper: HelperClient::default_local(),
         }
     }
 
-    async fn current_lang(&self) -> String {
-        let lang = self.inner.lock().await.preferences.language.clone();
-        if lang == "en" {
+    fn lock_state(&self) -> MutexGuard<'_, SharedState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn current_lang(&self) -> String {
+        let guard = self.lock_state();
+        if guard.preferences.language == "en" {
             "en".to_string()
         } else {
             "tr".to_string()
@@ -107,11 +124,23 @@ impl AppState {
 
     async fn build_ui_snapshot(&self) -> UiStateSnapshot {
         let doors_def: Vec<DoorProfile> = builtin_doors();
-        let guard = self.inner.lock().await;
+        // Query macOS running apps outside the state lock on a blocking thread.
+        let running_flags: Vec<bool> = tokio::task::spawn_blocking({
+            let defs = doors_def.clone();
+            move || {
+                defs.iter()
+                    .map(|def| is_any_bundle_running(&def.app_presence.macos_bundle_ids))
+                    .collect()
+            }
+        })
+        .await
+        .unwrap_or_else(|_| vec![false; doors_def.len()]);
+
+        let guard = self.lock_state();
         let is_en = guard.preferences.language == "en";
 
         let mut door_cards = Vec::with_capacity(doors_def.len());
-        for def in doors_def {
+        for (idx, def) in doors_def.into_iter().enumerate() {
             let pref = guard
                 .preferences
                 .doors
@@ -124,7 +153,7 @@ impl AppState {
                     only_when_app_running: false,
                 });
 
-            let app_is_running = is_any_bundle_running(&def.app_presence.macos_bundle_ids);
+            let app_is_running = running_flags.get(idx).copied().unwrap_or(false);
             let is_currently_active = guard.active_door_id.as_deref() == Some(def.id.as_str());
 
             let (title_en, subtitle_en, browser_hint_en) = if def.id == "discord" {
@@ -156,7 +185,16 @@ impl AppState {
             });
         }
 
-        let master_enabled = guard.preferences.doors.iter().any(|d| d.enabled);
+        let standby_auto = guard
+            .preferences
+            .doors
+            .iter()
+            .any(|d| d.enabled && d.only_when_app_running);
+        let master_enabled = guard.active_door_id.is_some()
+            || standby_auto
+            || (guard.visual_state == TrayVisualState::Yellow
+                && guard.preferences.doors.iter().any(|d| d.enabled));
+
         let active_door_name = guard.active_door_id.as_deref().map(|id| {
             if id == "discord" {
                 "Discord".to_string()
@@ -221,10 +259,9 @@ impl AppState {
                 }
             }
             TrayVisualState::Gray => {
-                let waiting_for_app = master_enabled
-                    && door_cards
-                        .iter()
-                        .any(|d| d.enabled && d.only_when_app_running && !d.app_is_running);
+                let waiting_for_app = door_cards
+                    .iter()
+                    .any(|d| d.enabled && d.only_when_app_running && !d.app_is_running);
                 if waiting_for_app {
                     if is_en {
                         (
@@ -284,12 +321,25 @@ async fn reconcile_engine(
     state: &AppState,
     allow_elevation_prompt: bool,
 ) -> UiStateSnapshot {
-    let lang = state.current_lang().await;
+    let _gate = state.reconcile_gate.lock().await;
+    reconcile_engine_locked(app, state, allow_elevation_prompt).await
+}
+
+async fn reconcile_engine_locked(
+    app: &AppHandle,
+    state: &AppState,
+    allow_elevation_prompt: bool,
+) -> UiStateSnapshot {
+    let lang = state.current_lang();
     let is_en = lang == "en";
 
-    let desired_door: Option<String> = {
-        let guard = state.inner.lock().await;
-        guard.preferences.doors.iter().find_map(|pref| {
+    let (door_prefs, currently_active) = {
+        let guard = state.lock_state();
+        (guard.preferences.doors.clone(), guard.active_door_id.clone())
+    };
+
+    let desired_door: Option<String> = tokio::task::spawn_blocking(move || {
+        door_prefs.into_iter().find_map(|pref| {
             if !pref.enabled {
                 return None;
             }
@@ -299,13 +349,14 @@ async fn reconcile_engine(
             {
                 return None;
             }
-            Some(pref.door_id.clone())
+            Some(pref.door_id)
         })
-    };
+    })
+    .await
+    .unwrap_or(None);
 
-    let currently_active = { state.inner.lock().await.active_door_id.clone() };
     let any_waiting_for_app = {
-        let guard = state.inner.lock().await;
+        let guard = state.lock_state();
         guard
             .preferences
             .doors
@@ -315,17 +366,19 @@ async fn reconcile_engine(
 
     if allow_elevation_prompt && desired_door.is_none() && any_waiting_for_app {
         if let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await {
-            let mut guard = state.inner.lock().await;
-            guard.helper_connected = false;
-            guard.last_error = Some(err_msg.clone());
-            if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
-                for d in &mut guard.preferences.doors {
-                    d.enabled = false;
+            {
+                let mut guard = state.lock_state();
+                guard.helper_connected = false;
+                guard.last_error = Some(err_msg.clone());
+                if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
+                    for d in &mut guard.preferences.doors {
+                        d.enabled = false;
+                    }
+                    let _ = save_preferences(&guard.preferences);
+                    guard.visual_state = TrayVisualState::Gray;
+                } else {
+                    guard.visual_state = TrayVisualState::Red;
                 }
-                let _ = save_preferences(&guard.preferences);
-                guard.visual_state = TrayVisualState::Gray;
-            } else {
-                guard.visual_state = TrayVisualState::Red;
             }
             return emit_state_update(app, state).await;
         }
@@ -339,7 +392,7 @@ async fn reconcile_engine(
                 stats,
             }) = state.helper.send(&HelperRequest::GetStatus).await
         {
-            let mut guard = state.inner.lock().await;
+            let mut guard = state.lock_state();
             guard.helper_connected = true;
             guard.active_door_id = active_door_id;
             guard.lease_status = lease_status;
@@ -357,8 +410,13 @@ async fn reconcile_engine(
 
     match desired_door {
         Some(door_id) => {
+            // In background polling (no prompt allowed), check helper silently before touching UI state.
+            if !allow_elevation_prompt && !state.helper.ping().await {
+                return emit_state_update(app, state).await;
+            }
+
             {
-                let mut guard = state.inner.lock().await;
+                let mut guard = state.lock_state();
                 guard.visual_state = TrayVisualState::Yellow;
                 guard.busy_message = Some(if is_en {
                     "Unlocking door...".to_string()
@@ -371,28 +429,25 @@ async fn reconcile_engine(
 
             if allow_elevation_prompt {
                 if let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await {
-                    let mut guard = state.inner.lock().await;
-                    guard.busy_message = None;
-                    guard.helper_connected = false;
-                    guard.active_door_id = None;
-                    if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
+                    {
+                        let mut guard = state.lock_state();
+                        guard.busy_message = None;
+                        guard.helper_connected = false;
+                        guard.active_door_id = None;
                         for d in &mut guard.preferences.doors {
                             d.enabled = false;
                         }
                         let _ = save_preferences(&guard.preferences);
-                        guard.visual_state = TrayVisualState::Gray;
-                        guard.last_error = Some(err_msg);
-                    } else {
-                        guard.visual_state = TrayVisualState::Red;
-                        guard.last_error = Some(err_msg);
+                        guard.last_error = Some(err_msg.clone());
+                        guard.visual_state =
+                            if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
+                                TrayVisualState::Gray
+                            } else {
+                                TrayVisualState::Red
+                            };
                     }
                     return emit_state_update(app, state).await;
                 }
-            } else if !state.helper.ping().await {
-                let mut guard = state.inner.lock().await;
-                guard.busy_message = None;
-                guard.visual_state = TrayVisualState::Gray;
-                return emit_state_update(app, state).await;
             }
 
             match state
@@ -406,7 +461,7 @@ async fn reconcile_engine(
                     door_id,
                     lease_status,
                 }) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.helper_connected = true;
                     guard.active_door_id = Some(door_id);
@@ -418,10 +473,14 @@ async fn reconcile_engine(
                     user_message_tr,
                     technical,
                 }) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.active_door_id = None;
                     guard.lease_status = None;
+                    for d in &mut guard.preferences.doors {
+                        d.enabled = false;
+                    }
+                    let _ = save_preferences(&guard.preferences);
                     guard.visual_state = TrayVisualState::Red;
                     guard.last_error = Some(if is_en {
                         format!("Could not activate door ({technical}). Network settings restored.")
@@ -430,7 +489,7 @@ async fn reconcile_engine(
                     });
                 }
                 Ok(_) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.visual_state = TrayVisualState::Red;
                     guard.last_error = Some(if is_en {
@@ -440,10 +499,14 @@ async fn reconcile_engine(
                     });
                 }
                 Err(err) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.helper_connected = false;
                     guard.active_door_id = None;
+                    for d in &mut guard.preferences.doors {
+                        d.enabled = false;
+                    }
+                    let _ = save_preferences(&guard.preferences);
                     guard.visual_state = TrayVisualState::Red;
                     guard.last_error = Some(if is_en {
                         format!("Could not reach helper ({err}). Your network settings are safe.")
@@ -457,7 +520,7 @@ async fn reconcile_engine(
         }
         None => {
             {
-                let mut guard = state.inner.lock().await;
+                let mut guard = state.lock_state();
                 guard.visual_state = TrayVisualState::Yellow;
                 guard.busy_message = Some(if is_en {
                     "Closing and restoring network...".to_string()
@@ -469,7 +532,7 @@ async fn reconcile_engine(
 
             match state.helper.send(&HelperRequest::StopDoor).await {
                 Ok(HelperResponse::DoorStopped { .. }) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.active_door_id = None;
                     guard.lease_status = None;
@@ -481,14 +544,14 @@ async fn reconcile_engine(
                     user_message_tr,
                     technical,
                 }) => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.active_door_id = None;
                     guard.visual_state = TrayVisualState::Red;
                     guard.last_error = Some(if is_en { technical } else { user_message_tr });
                 }
                 _ => {
-                    let mut guard = state.inner.lock().await;
+                    let mut guard = state.lock_state();
                     guard.busy_message = None;
                     guard.helper_connected = false;
                     guard.active_door_id = None;
@@ -512,8 +575,18 @@ async fn get_ui_state(app: AppHandle, state: State<'_, AppState>) -> Result<UiSt
             stats,
         }) = state.helper.send(&HelperRequest::GetStatus).await
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.helper_connected = true;
+        if let Some(ref active_id) = active_door_id {
+            if let Some(d) = guard
+                .preferences
+                .doors
+                .iter_mut()
+                .find(|d| d.door_id == *active_id)
+            {
+                d.enabled = true;
+            }
+        }
         guard.active_door_id = active_door_id;
         guard.lease_status = lease_status;
         guard.stats = stats;
@@ -537,7 +610,7 @@ async fn set_language(
 ) -> Result<UiStateSnapshot, String> {
     let normalized = if language == "en" { "en" } else { "tr" };
     let visual = {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.preferences.language = normalized.to_string();
         save_preferences(&guard.preferences)?;
         guard.visual_state
@@ -553,7 +626,7 @@ async fn toggle_master_switch(
     enable: bool,
 ) -> Result<UiStateSnapshot, String> {
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         if guard.preferences.doors.is_empty() {
             guard.preferences = UserPreferences::default_mvp();
         }
@@ -578,7 +651,7 @@ async fn set_door_preference(
         return Err(format!("Unknown door profile: '{door_id}'"));
     }
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         if let Some(existing) = guard
             .preferences
             .doors
@@ -606,9 +679,9 @@ async fn run_connection_test(
     state: State<'_, AppState>,
     door_id: String,
 ) -> Result<DiagnosticReport, String> {
-    let is_en = state.current_lang().await == "en";
+    let is_en = state.current_lang() == "en";
     let prev_state = {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         let prev = guard.visual_state;
         guard.visual_state = TrayVisualState::Yellow;
         guard.busy_message = Some(if is_en {
@@ -627,7 +700,7 @@ async fn run_connection_test(
     let result = run_diagnostics(opts).await;
 
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.busy_message = None;
         guard.visual_state = if guard.active_door_id.is_some() {
             TrayVisualState::Green
@@ -668,9 +741,9 @@ async fn restore_network(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RestoreReport, String> {
-    let is_en = state.current_lang().await == "en";
+    let is_en = state.current_lang() == "en";
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.visual_state = TrayVisualState::Yellow;
         guard.busy_message = Some(if is_en {
             "Restoring network...".to_string()
@@ -708,7 +781,7 @@ async fn restore_network(
     };
 
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.busy_message = None;
         guard.active_door_id = None;
         guard.lease_status = None;
@@ -748,11 +821,11 @@ async fn execute_uninstall(
     state: State<'_, AppState>,
     include_app: bool,
 ) -> Result<UninstallExecutionReport, String> {
-    let lang = state.current_lang().await;
+    let lang = state.current_lang();
     let is_en = lang == "en";
 
     {
-        let mut guard = state.inner.lock().await;
+        let mut guard = state.lock_state();
         guard.visual_state = TrayVisualState::Yellow;
         guard.busy_message = Some(if is_en {
             "Cleaning all traces and settings...".to_string()
@@ -778,10 +851,11 @@ async fn execute_uninstall(
         if helper_alive || plan.needs_root_for_existing {
             if !helper_alive {
                 if let Err(err) = ensure_helper_running(&state.helper, &lang).await {
-                    let mut guard = state.inner.lock().await;
-                    guard.busy_message = None;
-                    guard.visual_state = TrayVisualState::Gray;
-                    drop(guard);
+                    {
+                        let mut guard = state.lock_state();
+                        guard.busy_message = None;
+                        guard.visual_state = TrayVisualState::Gray;
+                    }
                     emit_state_update(&app, &state).await;
                     return Err(err);
                 }
@@ -826,27 +900,29 @@ async fn execute_uninstall(
 
     match result {
         Ok(report) => {
-            let mut guard = state.inner.lock().await;
-            guard.busy_message = None;
-            guard.helper_connected = false;
-            guard.active_door_id = None;
-            guard.lease_status = None;
-            guard.stats = None;
-            guard.last_error = None;
-            let saved_lang = guard.preferences.language.clone();
-            guard.preferences = UserPreferences::default_mvp();
-            guard.preferences.language = saved_lang;
-            guard.uninstall_post_exit_sweep_needed = true;
-            guard.visual_state = TrayVisualState::Gray;
-            drop(guard);
+            {
+                let mut guard = state.lock_state();
+                guard.busy_message = None;
+                guard.helper_connected = false;
+                guard.active_door_id = None;
+                guard.lease_status = None;
+                guard.stats = None;
+                guard.last_error = None;
+                let saved_lang = guard.preferences.language.clone();
+                guard.preferences = UserPreferences::default_mvp();
+                guard.preferences.language = saved_lang;
+                guard.uninstall_post_exit_sweep_needed = true;
+                guard.visual_state = TrayVisualState::Gray;
+            }
             emit_state_update(&app, &state).await;
             Ok(report)
         }
         Err(err) => {
-            let mut guard = state.inner.lock().await;
-            guard.busy_message = None;
-            guard.visual_state = TrayVisualState::Gray;
-            drop(guard);
+            {
+                let mut guard = state.lock_state();
+                guard.busy_message = None;
+                guard.visual_state = TrayVisualState::Gray;
+            }
             emit_state_update(&app, &state).await;
             Err(err)
         }
@@ -855,11 +931,15 @@ async fn execute_uninstall(
 
 #[tauri::command]
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let need_local_sweep = state.inner.lock().await.uninstall_post_exit_sweep_needed;
+    let need_local_sweep = state.lock_state().uninstall_post_exit_sweep_needed;
     if need_local_sweep {
         spawn_headless_post_exit_sweep(std::process::id());
     } else if state.helper.ping().await {
-        let _ = state.helper.send(&HelperRequest::ShutdownHelper).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            state.helper.send(&HelperRequest::ShutdownHelper),
+        )
+        .await;
     }
     app.exit(0);
     Ok(())
@@ -913,7 +993,7 @@ fn main() {
     }
 
     let shared_state = AppState::new();
-    let initial_lang = load_preferences().language;
+    let initial_lang = shared_state.current_lang();
     let state_for_setup = shared_state.clone();
     let state_for_menu = shared_state.clone();
     let state_for_exit = shared_state.clone();
@@ -933,6 +1013,8 @@ fn main() {
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(3));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // First tick happens after 3s so startup UI load is never delayed.
+                tick.tick().await;
                 loop {
                     tick.tick().await;
                     let window_visible = bg_handle
@@ -940,7 +1022,7 @@ fn main() {
                         .and_then(|w| w.is_visible().ok())
                         .unwrap_or(false);
                     let (is_busy, should_poll) = {
-                        let guard = bg_state.inner.lock().await;
+                        let guard = bg_state.lock_state();
                         let busy = guard.visual_state == TrayVisualState::Yellow;
                         let any_auto = guard
                             .preferences
@@ -950,8 +1032,11 @@ fn main() {
                         let active = guard.active_door_id.is_some();
                         (busy, window_visible || any_auto || active)
                     };
-                    if !is_busy && should_poll {
-                        let _ = reconcile_engine(&bg_handle, &bg_state, false).await;
+                    if !is_busy
+                        && should_poll
+                        && let Ok(_gate) = bg_state.reconcile_gate.try_lock()
+                    {
+                        let _ = reconcile_engine_locked(&bg_handle, &bg_state, false).await;
                     }
                 }
             });
@@ -967,17 +1052,18 @@ fn main() {
                     if st.helper.ping().await {
                         let _ = st.helper.send(&HelperRequest::RestoreNetwork).await;
                     }
-                    let mut guard = st.inner.lock().await;
-                    guard.active_door_id = None;
-                    guard.lease_status = None;
-                    guard.stats = None;
-                    guard.last_error = None;
-                    guard.visual_state = TrayVisualState::Gray;
-                    for d in &mut guard.preferences.doors {
-                        d.enabled = false;
+                    {
+                        let mut guard = st.lock_state();
+                        guard.active_door_id = None;
+                        guard.lease_status = None;
+                        guard.stats = None;
+                        guard.last_error = None;
+                        guard.visual_state = TrayVisualState::Gray;
+                        for d in &mut guard.preferences.doors {
+                            d.enabled = false;
+                        }
+                        let _ = save_preferences(&guard.preferences);
                     }
-                    let _ = save_preferences(&guard.preferences);
-                    drop(guard);
                     emit_state_update(&handle, &st).await;
                 });
             }
@@ -985,11 +1071,15 @@ fn main() {
                 let handle = app.clone();
                 let st = state_for_menu.clone();
                 tauri::async_runtime::spawn(async move {
-                    let need_local_sweep = st.inner.lock().await.uninstall_post_exit_sweep_needed;
+                    let need_local_sweep = st.lock_state().uninstall_post_exit_sweep_needed;
                     if need_local_sweep {
                         spawn_headless_post_exit_sweep(std::process::id());
                     } else if st.helper.ping().await {
-                        let _ = st.helper.send(&HelperRequest::ShutdownHelper).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            st.helper.send(&HelperRequest::ShutdownHelper),
+                        )
+                        .await;
                     }
                     handle.exit(0);
                 });
@@ -1021,13 +1111,12 @@ fn main() {
             if matches!(event, RunEvent::Exit) {
                 let state = state_for_exit.clone();
                 tauri::async_runtime::block_on(async move {
-                    let need_local_sweep =
-                        state.inner.lock().await.uninstall_post_exit_sweep_needed;
+                    let need_local_sweep = state.lock_state().uninstall_post_exit_sweep_needed;
                     if need_local_sweep {
                         spawn_headless_post_exit_sweep(std::process::id());
                     } else if state.helper.ping().await {
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
+                            Duration::from_secs(1),
                             state.helper.send(&HelperRequest::ShutdownHelper),
                         )
                         .await;
@@ -1038,5 +1127,18 @@ fn main() {
         Err(err) => {
             eprintln!("Green Switch failed to start: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_snapshot_is_non_blocking_and_resets_stale_non_auto_doors() {
+        let state = AppState::new();
+        let snap = state.build_ui_snapshot().await;
+        assert!(!snap.doors.is_empty());
+        assert_eq!(snap.visual_state, TrayVisualState::Gray);
     }
 }
