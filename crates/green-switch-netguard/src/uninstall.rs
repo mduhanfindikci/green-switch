@@ -18,6 +18,9 @@ pub enum ArtifactKind {
     UserAppSupportDir,
     UserPreferencesPlist,
     UserCachesDir,
+    UserWebKitDir,
+    UserHttpStoragesDir,
+    UserSavedStateDir,
     UserLogsDir,
     ManagedResolverFile,
     ApplicationBundle,
@@ -63,6 +66,9 @@ pub struct UninstallRoots {
     pub user_app_support: PathBuf,
     pub user_preferences_plist: PathBuf,
     pub user_caches: PathBuf,
+    pub user_webkit: PathBuf,
+    pub user_http_storages: PathBuf,
+    pub user_saved_state: PathBuf,
     pub user_logs: PathBuf,
     pub etc_resolver_dir: PathBuf,
     pub app_bundle: PathBuf,
@@ -98,6 +104,11 @@ impl UninstallRoots {
                 .join("Library/Preferences")
                 .join(format!("{APP_IDENTIFIER}.plist")),
             user_caches: user_home.join("Library/Caches").join(APP_IDENTIFIER),
+            user_webkit: user_home.join("Library/WebKit").join(APP_IDENTIFIER),
+            user_http_storages: user_home.join("Library/HTTPStorages").join(APP_IDENTIFIER),
+            user_saved_state: user_home
+                .join("Library/Saved Application State")
+                .join(format!("{APP_IDENTIFIER}.savedState")),
             user_logs: user_home.join("Library/Logs").join(APP_IDENTIFIER),
             etc_resolver_dir: sys_root.join("etc/resolver"),
             app_bundle: sys_root.join("Applications/YesilAnahtar.app"),
@@ -156,6 +167,17 @@ impl UninstallEngine {
                 false,
             ),
             mk_artifact(ArtifactKind::UserCachesDir, &r.user_caches, false),
+            mk_artifact(ArtifactKind::UserWebKitDir, &r.user_webkit, false),
+            mk_artifact(
+                ArtifactKind::UserHttpStoragesDir,
+                &r.user_http_storages,
+                false,
+            ),
+            mk_artifact(
+                ArtifactKind::UserSavedStateDir,
+                &r.user_saved_state,
+                false,
+            ),
             mk_artifact(ArtifactKind::UserLogsDir, &r.user_logs, false),
         ];
 
@@ -334,6 +356,7 @@ pub fn is_allowed_uninstall_path(path: &Path) -> bool {
         file_name,
         "tr.yesilanahtar"
             | "tr.yesilanahtar.plist"
+            | "tr.yesilanahtar.savedState"
             | "tr.yesilanahtar.helper"
             | "tr.yesilanahtar.helper.plist"
             | "tr.yesilanahtar.helper.sock"
@@ -424,6 +447,9 @@ mod tests {
             &roots.system_app_support,
             &roots.user_app_support,
             &roots.user_caches,
+            &roots.user_webkit,
+            &roots.user_http_storages,
+            &roots.user_saved_state,
             &roots.user_logs,
             &roots.etc_resolver_dir,
             &roots.app_bundle,

@@ -42,6 +42,8 @@ struct HelperState {
     active_door_id: Option<String>,
     engine: Option<RunningEngine>,
     should_exit: bool,
+    /// Kaldırma sonrası WKWebView çıkışında yeniden oluşturulan önbellekleri süpürmek için bilgi.
+    post_exit_sweep: Option<(u32, UninstallOptions)>,
 }
 
 #[tokio::main]
@@ -69,6 +71,7 @@ async fn main() -> ExitCode {
         active_door_id: None,
         engine: None,
         should_exit: false,
+        post_exit_sweep: None,
     };
 
     let mut parent_check = tokio::time::interval(Duration::from_secs(2));
@@ -115,6 +118,20 @@ async fn main() -> ExitCode {
     if let Some(engine) = state.engine.take() {
         let _ = engine.stop().await;
     }
+
+    // Kaldırma işlemi istendiyse, arayüz (WKWebView) tamamen kapandıktan sonra
+    // macOS WebKit'in kapanışta yeniden oluşturabileceği önbellek/destek klasörlerini son kez süpür!
+    if let Some((ui_pid, sweep_opts)) = state.post_exit_sweep.take() {
+        for _ in 0..240 {
+            if !is_process_alive(ui_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = UninstallEngine::execute(&sweep_opts);
+    }
+
     let _ = fs::remove_file(&cli.socket);
     ExitCode::SUCCESS
 }
@@ -274,6 +291,7 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
         HelperRequest::UninstallAll {
             include_app_bundle,
             user_home,
+            post_exit_wait_pid,
         } => {
             state.active_door_id = None;
             if let Some(engine) = state.engine.take() {
@@ -288,6 +306,9 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                 paths: roots,
             };
 
+            if let Some(ui_pid) = post_exit_wait_pid {
+                state.post_exit_sweep = Some((ui_pid, opts.clone()));
+            }
             state.should_exit = true;
             match UninstallEngine::execute(&opts) {
                 Ok(report) => HelperResponse::Uninstalled { report },

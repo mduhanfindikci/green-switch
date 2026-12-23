@@ -22,6 +22,8 @@ pub enum HelperRequest {
     UninstallAll {
         include_app_bundle: bool,
         user_home: String,
+        #[serde(default)]
+        post_exit_wait_pid: Option<u32>,
     },
     ShutdownHelper,
 }

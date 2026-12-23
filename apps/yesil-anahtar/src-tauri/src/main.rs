@@ -63,6 +63,8 @@ struct SharedState {
     lease_status: Option<LeaseStatus>,
     last_error_tr: Option<String>,
     busy_message_tr: Option<String>,
+    /// Kullanıcı "Tamamen Kaldır" çalıştırdıysa çıkışta WebKit önbellek süpürücüsü tetiklenir.
+    uninstall_post_exit_sweep_needed: bool,
 }
 
 #[derive(Clone)]
@@ -83,6 +85,7 @@ impl AppState {
                 lease_status: None,
                 last_error_tr: None,
                 busy_message_tr: None,
+                uninstall_post_exit_sweep_needed: false,
             })),
             helper: HelperClient::default_local(),
         }
@@ -625,6 +628,7 @@ async fn execute_uninstall(
             .send(&HelperRequest::UninstallAll {
                 include_app_bundle: include_app,
                 user_home: current_user_home(),
+                post_exit_wait_pid: Some(std::process::id()),
             })
             .await
         {
@@ -654,6 +658,8 @@ async fn execute_uninstall(
         guard.last_error_tr = None;
         // Bellek içi tercihleri de temiz sıfır duruma al (diske yeniden yazılmaz!)
         guard.preferences = UserPreferences::default_mvp();
+        // Kapanışta WebKit'in yeniden oluşturabileceği önbellekleri her durumda süpür!
+        guard.uninstall_post_exit_sweep_needed = true;
         guard.visual_state = TrayVisualState::Gray;
     }
     emit_state_update(&app, &state).await;
@@ -662,12 +668,65 @@ async fn execute_uninstall(
 
 #[tauri::command]
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let _ = state.helper.send(&HelperRequest::ShutdownHelper).await;
+    let need_local_sweep = state.inner.lock().await.uninstall_post_exit_sweep_needed;
+    if need_local_sweep {
+        spawn_headless_post_exit_sweep(std::process::id());
+    } else {
+        let _ = state.helper.send(&HelperRequest::ShutdownHelper).await;
+    }
     app.exit(0);
     Ok(())
 }
 
+/// WebKit başlatmadan çalışan saf-Rust çıkış sonrası temizleyici.
+/// `WKWebView` kapanırken yeniden oluşturduğu `Caches`/`WebKit`/`Application Support`
+/// klasörlerini süreç tamamen kapandıktan sonra süpürür (gerçek 0 bayt kalıntı).
+fn maybe_run_headless_post_exit_sweep() -> bool {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--post-exit-sweep") {
+        return false;
+    }
+    let wait_pid = args.next().and_then(|s| s.parse::<u32>().ok());
+    if let Some(pid) = wait_pid {
+        for _ in 0..40 {
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    let opts = UninstallOptions {
+        dry_run: false,
+        include_app_bundle: false,
+        ..UninstallOptions::default()
+    };
+    let _ = UninstallEngine::execute(&opts);
+    true
+}
+
+fn spawn_headless_post_exit_sweep(ui_pid: u32) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .args(["--post-exit-sweep", &ui_pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
 fn main() {
+    // WebKit/AppKit HİÇ yüklenmeden önce çıkış sonrası süpürme modunu kontrol et!
+    if maybe_run_headless_post_exit_sweep() {
+        return;
+    }
+
     let shared_state = AppState::new();
     let state_for_setup = shared_state.clone();
     let state_for_menu = shared_state.clone();
@@ -771,13 +830,18 @@ fn main() {
         Ok(app) => app.run(move |_app_handle, event| {
             // Cmd+Q veya macOS oturum kapatma anında yardımcıyı anında kapat ve ağı geri yükle
             if matches!(event, RunEvent::Exit) {
-                let helper = state_for_exit.helper.clone();
+                let state = state_for_exit.clone();
                 tauri::async_runtime::block_on(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        helper.send(&HelperRequest::ShutdownHelper),
-                    )
-                    .await;
+                    let need_local_sweep = state.inner.lock().await.uninstall_post_exit_sweep_needed;
+                    if need_local_sweep {
+                        spawn_headless_post_exit_sweep(std::process::id());
+                    } else {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            state.helper.send(&HelperRequest::ShutdownHelper),
+                        )
+                        .await;
+                    }
                 });
             }
         }),
