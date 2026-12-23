@@ -17,7 +17,7 @@ macOS Apple Silicon (`aarch64-apple-darwin`) için Rust + Tauri v2 tabanlı, aç
 
 - [x] **Aşama 1:** Mimari tasarım, kapı veri modeli, macOS taşıma karşılaştırması ([docs/architecture.md](docs/architecture.md))
 - [x] **Aşama 2:** Salt okunur teşhis aracı (sisteme dokunmadan DNS, TCP/TLS SNI, yerel DPI parçalama ve UDP/STUN ölçümü)
-- [ ] **Aşama 3:** Atomik ağ yedekleme, geri yükleme ve kalıntısız kaldırma motoru
+- [x] **Aşama 3:** Atomik ağ yedekleme, çökme/uyku geri yükleme ve kalıntısız tek tıkla kaldırma motoru (`green-switch-netguard` + `green-switch-guard`)
 - [ ] **Aşama 4:** Çekirdek yönlendirme motoru (MVP Kapısı: Discord Yazı + Ses/UDP)
 - [ ] **Aşama 5:** Sade macOS menü bar arayüzü (Tauri v2)
 - [ ] **Aşama 6:** Güvenlik denetimi, SHA-256 doğrulama ve bireysel dağıtım
