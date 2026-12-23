@@ -93,10 +93,11 @@ impl EphemeralNetworkLease {
         let utun = crate::darwin_utun::EphemeralUtun::open_and_configure()?;
 
         // 2. Bellek içi (`SCDynamicStoreAddTemporaryValue`) Split-DNS kaydını ekle.
+        // DNS sunucu adresi `198.18.0.2` (`utun` karşı ucu): macOS sorguları doğrudan `utun` tünelimize yollar!
         // Hata olursa `utun` burada `Drop` edilip otomatik kapanır!
         let split_dns = crate::darwin_scstore::EphemeralSplitDnsSession::register(
             utun.interface_name(),
-            utun.local_ipv4(),
+            utun.dns_ipv4(),
             &config.door.routing_scope.domains,
         )?;
 
@@ -130,17 +131,17 @@ impl EphemeralNetworkLease {
             .map(String::as_str)
             .unwrap_or("discord.com");
         let scutil_sees_scoped_domains =
-            scutil_out.contains(first_domain) && scutil_out.contains(self.utun.local_ipv4());
+            scutil_out.contains(first_domain) && scutil_out.contains(self.utun.dns_ipv4());
 
         let normal_traffic_interface =
             crate::darwin_utun::query_route_interface("1.1.1.1").unwrap_or(None);
         let split_traffic_interface =
-            crate::darwin_utun::query_route_interface(self.utun.local_ipv4()).unwrap_or(None);
+            crate::darwin_utun::query_route_interface(self.utun.dns_ipv4()).unwrap_or(None);
         let current_global_dns = crate::darwin_scstore::read_global_dns_servers();
 
         Ok(LeaseStatus {
             utun_interface: self.utun.interface_name().to_string(),
-            utun_local_ipv4: self.utun.local_ipv4().to_string(),
+            utun_local_ipv4: format!("{} -> {}", self.utun.local_ipv4(), self.utun.dns_ipv4()),
             split_cidr: self.utun.split_cidr().to_string(),
             scoped_domains: self.split_dns.domains().to_vec(),
             sc_dns_key: self.split_dns.dns_key().to_string(),
@@ -216,7 +217,7 @@ pub fn restore_and_verify_with_baseline(
         .map(|base| compute_system_diff(base, &current));
 
     let baseline_verified_after_restore = match &diff {
-        Some(d) => d.matches_baseline,
+        Some(d) => d.green_switch_clean,
         None => {
             !current.green_switch_sc_dns_present
                 && current
@@ -230,12 +231,18 @@ pub fn restore_and_verify_with_baseline(
         }
     };
 
-    let summary_tr = if baseline_verified_after_restore {
-        "Ağ ayarlarınız eksiksiz olarak ilk haline döndürüldü ve doğrulandı (0 kalıntı)."
-            .to_string()
-    } else {
-        "Temizlik tamamlandı ancak sistem ağında harici bir farklılık görünüyor; ayrıntılar için 'Neler Değişti?' çıktısını inceleyin."
-            .to_string()
+    let summary_tr = match &diff {
+        Some(d) if d.matches_baseline => {
+            "Ağ ayarlarınız eksiksiz olarak ilk haline döndürüldü ve doğrulandı (0 kalıntı)."
+                .to_string()
+        }
+        Some(d) if d.green_switch_clean => d.summary_tr.clone(),
+        _ if baseline_verified_after_restore => {
+            "Ağ ayarlarınız eksiksiz olarak ilk haline döndürüldü ve doğrulandı (0 kalıntı)."
+                .to_string()
+        }
+        _ => "Temizlik tamamlandı ancak beklenmeyen bir kalıntı tespit edildi; 'Neler Değişti?' çıktısını inceleyin."
+            .to_string(),
     };
 
     Ok(RestoreReport {

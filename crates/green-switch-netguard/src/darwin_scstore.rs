@@ -164,7 +164,7 @@ impl EphemeralSplitDnsSession {
             CFString::new("InterfaceName"),
             CFString::new(&self.utun_interface).as_CFType(),
         );
-        let addrs_arr = CFArray::from_CFTypes(&[CFString::new(&self.server_ipv4)]);
+        let addrs_arr = CFArray::from_CFTypes(&[CFString::new(crate::UTUN_LOCAL_IPV4)]);
         ipv4_dict.set(CFString::new("Addresses"), addrs_arr.as_CFType());
 
         let cf_ipv4_key = CFString::new(&self.ipv4_key);

@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 /// "Neler Değişti?" şeffaflık ekranı için canlı ağ fark raporu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemDiffReport {
-    /// Mevcut sistemin, yedeklenen başlangıç durumuyla birebir eşleşip eşleşmediği.
+    /// Yeşil Anahtar'a ait tüm geçici ayarların sıfır kalıntıyla kapalı olup olmadığı.
+    pub green_switch_clean: bool,
+    /// Mevcut sistemin, yedeklenen başlangıç durumuyla (harici Wi-Fi/Ethernet değişimi dahil) birebir eşleşip eşleşmediği.
     pub matches_baseline: bool,
+    /// Oturum sırasında kullanıcı/macOS kaynaklı fiziksel ağ değişimi (ör. en0 -> en1) olup olmadığı.
+    pub external_network_changed: bool,
     pub active_green_switch_utun: Option<String>,
     pub active_split_cidr: Option<String>,
     pub green_switch_sc_dns_active: bool,
@@ -88,18 +92,28 @@ pub fn compute_system_diff(
         "Kök Sertifika (Root CA) / TLS İçerik Okuma: 0 adet (KESİNLİKLE EKLENMEDİ).".to_string(),
     ];
 
-    let matches_baseline = active_green_switch_utun.is_none()
+    let green_switch_clean = active_green_switch_utun.is_none()
         && !current.green_switch_sc_dns_present
-        && managed_etc_resolver_files.is_empty()
+        && managed_etc_resolver_files.is_empty();
+
+    let external_network_changed = baseline.primary_interface != current.primary_interface
+        || baseline.scutil_dns_sha256 != current.scutil_dns_sha256;
+
+    let matches_baseline = green_switch_clean
         && baseline.split_cidr_route_interface == current.split_cidr_route_interface
         && baseline.scutil_dns_sha256 == current.scutil_dns_sha256;
 
     let summary_tr = if matches_baseline {
         "Sistem ağ ayarlarınız başlangıç durumuyla birebir aynı (0 kalıntı, 0 aktif değişiklik)."
             .to_string()
+    } else if green_switch_clean && external_network_changed {
+        format!(
+            "Yeşil Anahtar tamamen temiz (0 kalıntı). Oturum sırasında fiziksel ağınız ({} -> {}) macOS tarafından güncellendi.",
+            baseline.primary_interface.as_deref().unwrap_or("-"),
+            current.primary_interface.as_deref().unwrap_or("-")
+        )
     } else if active_changes_tr.is_empty() {
-        "Yeşil Anahtar aktif değil; ancak sistem ağında (ör. Wi-Fi değişimi) harici bir fark görünüyor."
-            .to_string()
+        "Yeşil Anahtar aktif değil (0 kalıntı).".to_string()
     } else {
         format!(
             "Yeşil Anahtar şu an {} dar ve geçici kapı ayarı uyguluyor; sistemin geri kalanı dokunulmadan çalışıyor.",
@@ -108,7 +122,9 @@ pub fn compute_system_diff(
     };
 
     SystemDiffReport {
+        green_switch_clean,
         matches_baseline,
+        external_network_changed,
         active_green_switch_utun,
         active_split_cidr,
         green_switch_sc_dns_active: current.green_switch_sc_dns_present,

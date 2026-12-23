@@ -1,6 +1,7 @@
+use crate::dns_server::{LocalSplitDnsContext, handle_dns_wire_packet};
 use crate::fake_ip::FakeIpTable;
 use crate::tcp_outbound::{DownlinkEvent, OutboundTcpParams, run_outbound_tcp_bridge};
-use crate::udp_bridge::UdpNatBridge;
+use crate::udp_bridge::{UdpNatBridge, build_ipv4_udp_packet, parse_ipv4_udp};
 use crate::utun_io::AsyncUtunIo;
 use green_switch_core::diagnostics::types::ClientHelloSplitMode;
 use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
@@ -18,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 const UTUN_MTU: usize = 1500;
 const TCP_SOCKET_BUFFER_SIZE: usize = 65_536;
 const MAX_CONCURRENT_TCP_CONNS: usize = 512;
+const IN_TUNNEL_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+const IN_TUNNEL_DNS_PORT: u16 = 53;
 
 /// Tünelin paylaştığı atomik sayaçlar (yalnızca bellek içi, sıfır PII).
 #[derive(Debug, Default)]
@@ -106,10 +109,11 @@ struct ActiveTcpBridge {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// `utun` <-> `smoltcp` (TCP + RFC 8446 parçalama) + UDP NAT olay döngüsü.
+/// `utun` <-> tünel içi Split-DNS (`198.18.0.2:53`) + `smoltcp` (TCP + RFC 8446 parçalama) + UDP NAT olay döngüsü.
 pub async fn run_utun_tunnel(
     utun_io: AsyncUtunIo,
     fake_ip_table: Arc<FakeIpTable>,
+    dns_ctx: Arc<LocalSplitDnsContext>,
     split_mode: ClientHelloSplitMode,
     counters: Arc<TunnelCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -134,11 +138,11 @@ pub async fn run_utun_tunnel(
     let mut tuple_index: HashMap<TcpFourTuple, SocketHandle> = HashMap::new();
 
     let (downlink_tx, mut downlink_rx) = mpsc::channel::<DownlinkEvent>(512);
-    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let mut udp_bridge = UdpNatBridge::new(
         Arc::clone(&fake_ip_table),
-        udp_reply_tx,
+        udp_reply_tx.clone(),
         Arc::clone(&counters.udp_datagrams_relayed),
         Arc::clone(&counters.bytes_uplink),
         Arc::clone(&counters.bytes_downlink),
@@ -191,9 +195,31 @@ pub async fn run_utun_tunnel(
                         );
                         device.rx_queue.push_back(pkt);
                     }
-                    // UDP
+                    // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> NAT köprüsü
                     17 => {
-                        udp_bridge.handle_uplink_packet(&pkt).await;
+                        if let Some(parsed) = parse_ipv4_udp(&pkt)
+                            && parsed.dst_ip == IN_TUNNEL_DNS_IP
+                            && parsed.dst_port == IN_TUNNEL_DNS_PORT
+                        {
+                            let ctx = Arc::clone(&dns_ctx);
+                            let reply_tx = udp_reply_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some(dns_reply) =
+                                    handle_dns_wire_packet(&parsed.payload, &ctx).await
+                                    && let Some(ip_reply) = build_ipv4_udp_packet(
+                                        parsed.dst_ip,
+                                        parsed.dst_port,
+                                        parsed.src_ip,
+                                        parsed.src_port,
+                                        &dns_reply,
+                                    )
+                                {
+                                    let _ = reply_tx.send(ip_reply).await;
+                                }
+                            });
+                        } else {
+                            udp_bridge.handle_uplink_packet(&pkt).await;
+                        }
                     }
                     _ => {}
                 }

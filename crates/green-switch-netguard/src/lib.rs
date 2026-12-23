@@ -40,8 +40,10 @@ pub use uninstall::{
 pub const APP_IDENTIFIER: &str = "tr.yesilanahtar";
 /// Ephemeral Split-DNS için `SCDynamicStore` servis kimliği.
 pub const SC_SERVICE_ID: &str = "tr.yesilanahtar.splitdns";
-/// `utun` sanal kapı arayüzünün yerel RFC 2544 IPv4 adresi.
+/// `utun` sanal kapı arayüzünün yerel RFC 2544 IPv4 adresi (istemci ucu).
 pub const UTUN_LOCAL_IPV4: &str = "198.18.0.1";
+/// `utun` sanal kapı arayüzünün karşı uç ve tünel içi Split-DNS IPv4 adresi (port 53).
+pub const UTUN_DNS_IPV4: &str = "198.18.0.2";
 /// `utun` sanal kapı arayüzünün katı split-routing alt ağı (RFC 2544 — kamusal internette kullanılmaz).
 pub const UTUN_SPLIT_CIDR: &str = "198.18.0.0/15";
 /// `/etc/resolver/*` fallback dosyaları (gerekirse) için zorunlu sahip etiketi.

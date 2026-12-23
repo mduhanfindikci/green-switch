@@ -188,8 +188,10 @@ impl UdpNatBridge {
             return;
         };
 
-        // 198.18.0.1 yerel DNS trafiği çekirdek tarafından doğrudan sokete gider; buradan asla aktarma.
-        if parsed.dst_ip == Ipv4Addr::new(198, 18, 0, 1) {
+        // 198.18.0.1 (yerel) ve 198.18.0.2:53 (tünel içi Split-DNS) NAT'a gönderilmez.
+        if parsed.dst_ip == Ipv4Addr::new(198, 18, 0, 1)
+            || parsed.dst_ip == Ipv4Addr::new(198, 18, 0, 2)
+        {
             return;
         }
 

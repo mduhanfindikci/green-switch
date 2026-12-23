@@ -1,6 +1,6 @@
 use crate::atomic_store::sha256_hex;
 use crate::error::NetGuardError;
-use crate::{RESOLVER_MANAGED_MARKER, UTUN_LOCAL_IPV4};
+use crate::{RESOLVER_MANAGED_MARKER, UTUN_DNS_IPV4};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -59,7 +59,7 @@ pub fn capture_network_baseline_with_resolver_dir(
         let green_switch_sc_dns_present = crate::darwin_scstore::is_green_switch_sc_dns_present();
         let existing_utun_interfaces = crate::darwin_utun::list_utun_interfaces();
         let split_cidr_route_interface =
-            crate::darwin_utun::query_route_interface(UTUN_LOCAL_IPV4).unwrap_or(None);
+            crate::darwin_utun::query_route_interface(UTUN_DNS_IPV4).unwrap_or(None);
 
         let scutil_dns_raw = read_scutil_dns_text();
         let scutil_dns_sha256 = sha256_hex(scutil_dns_raw.as_bytes());

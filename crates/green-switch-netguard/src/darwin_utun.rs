@@ -7,7 +7,7 @@
 //! aldığında macOS çekirdeği arayüzü ve ona bağlı `198.18.0.0/15` rotasını otomatik olarak siler.
 
 use crate::error::NetGuardError;
-use crate::{UTUN_LOCAL_IPV4, UTUN_SPLIT_CIDR};
+use crate::{UTUN_DNS_IPV4, UTUN_LOCAL_IPV4, UTUN_SPLIT_CIDR};
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
@@ -41,11 +41,12 @@ pub struct EphemeralUtun {
     fd: OwnedFd,
     interface_name: String,
     local_ipv4: String,
+    dns_ipv4: String,
     split_cidr: String,
 }
 
 impl EphemeralUtun {
-    /// Yeni bir `utunN` arayüzü açar, yalnızca `198.18.0.1` IP'sini atar ve
+    /// Yeni bir `utunN` arayüzü açar, `198.18.0.1 <-> 198.18.0.2` nokta-nokta adreslerini atar ve
     /// yalnızca `198.18.0.0/15` (RFC 2544) rotasını bu arayüze bağlar.
     pub fn open_and_configure() -> Result<Self, NetGuardError> {
         let (fd, interface_name) = open_kernel_utun()?;
@@ -53,6 +54,7 @@ impl EphemeralUtun {
             fd,
             interface_name,
             local_ipv4: UTUN_LOCAL_IPV4.to_string(),
+            dns_ipv4: UTUN_DNS_IPV4.to_string(),
             split_cidr: UTUN_SPLIT_CIDR.to_string(),
         };
 
@@ -68,6 +70,10 @@ impl EphemeralUtun {
         &self.local_ipv4
     }
 
+    pub fn dns_ipv4(&self) -> &str {
+        &self.dns_ipv4
+    }
+
     pub fn split_cidr(&self) -> &str {
         &self.split_cidr
     }
@@ -76,7 +82,7 @@ impl EphemeralUtun {
         self.fd.as_raw_fd()
     }
 
-    /// Arayüz IP'sini ve tekil `198.18.0.0/15` rotasını yapılandırır.
+    /// Arayüz IP'lerini (`198.18.0.1 -> 198.18.0.2`) ve tekil `198.18.0.0/15` rotasını yapılandırır.
     pub fn configure_address_and_route(&self) -> Result<(), NetGuardError> {
         run_checked_cmd(
             "/sbin/ifconfig",
@@ -84,7 +90,7 @@ impl EphemeralUtun {
                 &self.interface_name,
                 "inet",
                 &self.local_ipv4,
-                &self.local_ipv4,
+                &self.dns_ipv4,
                 "netmask",
                 "255.254.0.0",
                 "mtu",
@@ -116,7 +122,7 @@ impl EphemeralUtun {
     /// Uyku/uyanma veya arayüz değişiminden sonra `198.18.0.0/15` rotasının hâlâ bu `utun`'a
     /// baktığını doğrular; kopmuşsa yeniden kurar.
     pub fn verify_or_reassert_route(&self) -> Result<bool, NetGuardError> {
-        let current_if = query_route_interface(&self.local_ipv4)?;
+        let current_if = query_route_interface(&self.dns_ipv4)?;
         if current_if.as_deref() == Some(self.interface_name.as_str()) {
             return Ok(false);
         }

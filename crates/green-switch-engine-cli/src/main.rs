@@ -25,6 +25,10 @@ struct Cli {
     /// Otomatik kapanma süresi (saniye, 0 = Ctrl+C / SIGTERM beklenir)
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
+
+    /// Motoru açar, canlı Discord API + e-Devlet split-routing kanıtını otomatik çalıştırıp temizce kapatır
+    #[arg(long)]
+    self_test: bool,
 }
 
 #[tokio::main]
@@ -89,58 +93,67 @@ async fn main() -> ExitCode {
     }
     println!();
     println!("Yalnızca Discord açık. Banka, e-Devlet, oyun ve diğer tüm bağlantılarınız normal.");
-    println!("Durdurup ağı ilk haline döndürmek için Ctrl+C'ye basın...");
-    println!();
+    print_discord_scutil_snippet();
 
-    let mut stats_tick = tokio::time::interval(Duration::from_secs(5));
-    stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = stats_tick.tick().await;
+    if cli.self_test {
+        println!();
+        println!("--- OTOMATİK CANLI KANIT TESTİ (--self-test) ---");
+        run_live_self_test().await;
+        println!("Test tamamlandı; motor temiz biçimde kapatılıyor...");
+    } else {
+        println!("Durdurup ağı ilk haline döndürmek için Ctrl+C'ye basın...");
+        println!();
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut stats_tick = tokio::time::interval(Duration::from_secs(5));
+        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let _ = stats_tick.tick().await;
 
-    let stop_after = async {
-        if cli.duration_secs == 0 {
-            std::future::pending::<()>().await;
-        } else {
-            tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
-        }
-    };
-    tokio::pin!(stop_after);
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    loop {
-        tokio::select! {
-            _ = &mut stop_after => {
-                println!("\nTest süresi doldu; motor kapatılıyor...");
-                break;
+        let stop_after = async {
+            if cli.duration_secs == 0 {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
             }
-            _ = tokio::signal::ctrl_c() => {
-                println!("\nCtrl+C alındı; motor durduruluyor ve ağ ilk haline döndürülüyor...");
-                break;
-            }
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+        };
+        tokio::pin!(stop_after);
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_after => {
+                    println!("\nTest süresi doldu; motor kapatılıyor...");
+                    break;
                 }
-            } => {
-                println!("\nSIGTERM alındı; motor durduruluyor ve ağ ilk haline döndürülüyor...");
-                break;
-            }
-            _ = stats_tick.tick() => {
-                let s = engine.stats_snapshot();
-                println!(
-                    "[Durum] DNS={} (reddedilen={}) | FakeIP={} | TCP açılan={} (aktif={}) | UDP={} | ↑ {} KB / ↓ {} KB",
-                    s.dns_queries_handled,
-                    s.dns_queries_refused,
-                    s.fake_ip_mappings_count,
-                    s.tcp_connections_opened,
-                    s.tcp_connections_active,
-                    s.udp_datagrams_relayed,
-                    s.bytes_uplink / 1024,
-                    s.bytes_downlink / 1024,
-                );
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nCtrl+C alındı; motor durduruluyor ve ağ ilk haline döndürülüyor...");
+                    break;
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    println!("\nSIGTERM alındı; motor durduruluyor ve ağ ilk haline döndürülüyor...");
+                    break;
+                }
+                _ = stats_tick.tick() => {
+                    let s = engine.stats_snapshot();
+                    println!(
+                        "[Durum] DNS={} (reddedilen={}) | FakeIP={} | TCP açılan={} (aktif={}) | UDP={} | ↑ {} KB / ↓ {} KB",
+                        s.dns_queries_handled,
+                        s.dns_queries_refused,
+                        s.fake_ip_mappings_count,
+                        s.tcp_connections_opened,
+                        s.tcp_connections_active,
+                        s.udp_datagrams_relayed,
+                        s.bytes_uplink / 1024,
+                        s.bytes_downlink / 1024,
+                    );
+                }
             }
         }
     }
@@ -177,4 +190,103 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_discord_scutil_snippet() {
+    let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--dns")
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.contains("domain   : discord.com") {
+            let start = idx.saturating_sub(1);
+            let end = (idx + 6).min(lines.len());
+            println!();
+            println!("[scutil --dns Önizleme (discord.com)]");
+            for l in &lines[start..end] {
+                println!("  {l}");
+            }
+            break;
+        }
+    }
+}
+
+async fn run_live_self_test() {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // 1. Discord API (macOS mDNSResponder -> utun 198.18.0.2:53 -> Fake-IP -> smoltcp -> RFC 8446 TLS 1.3)
+    println!("[Kanıt 1] Discord API (https://discord.com/api/v10/gateway):");
+    let discord_out = tokio::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "8",
+            "-w",
+            "\n  -> IP=%{remote_ip} | TLS=%{time_appconnect}s | HTTP=%{http_code}",
+            "https://discord.com/api/v10/gateway",
+        ])
+        .output()
+        .await;
+    match discord_out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            println!("  Yanıt: {}", stdout.trim());
+            if !stderr.trim().is_empty() {
+                println!("  Not  : {}", stderr.trim());
+            }
+        }
+        Err(err) => println!("  Hata : {err}"),
+    }
+
+    // 2. Discord TLS Sertifika Veren Kurum Kanıtı (Sıfır MITM / Sıfır Root CA!)
+    let cert_out = tokio::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sv",
+            "--max-time",
+            "8",
+            "-o",
+            "/dev/null",
+            "https://discord.com/api/v10/gateway",
+        ])
+        .output()
+        .await;
+    if let Ok(o) = cert_out {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        for line in stderr.lines() {
+            if line.contains("Connected to")
+                || line.contains("SSL connection")
+                || line.contains("subject:")
+                || line.contains("issuer:")
+            {
+                println!("  TLS  : {}", line.trim());
+            }
+        }
+    }
+
+    // 3. e-Devlet (Katı Split-Routing Kanıtı: ASLA 198.18.x.x değil, doğrudan en0/en1!)
+    println!("[Kanıt 2] e-Devlet (https://www.turkiye.gov.tr — Split-Routing Doğrulaması):");
+    let edevlet_out = tokio::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "8",
+            "-o",
+            "/dev/null",
+            "-w",
+            "  -> IP=%{remote_ip} | TLS=%{time_appconnect}s | HTTP=%{http_code}",
+            "https://www.turkiye.gov.tr",
+        ])
+        .output()
+        .await;
+    match edevlet_out {
+        Ok(o) => println!("{}", String::from_utf8_lossy(&o.stdout)),
+        Err(err) => println!("  Hata : {err}"),
+    }
+
+    println!();
 }

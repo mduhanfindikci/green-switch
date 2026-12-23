@@ -1,4 +1,4 @@
-use crate::dns_server::{LocalSplitDnsContext, run_local_split_dns_server};
+use crate::dns_server::LocalSplitDnsContext;
 use crate::error::EngineError;
 use crate::fake_ip::FakeIpTable;
 use crate::tunnel::{TunnelCounters, run_utun_tunnel};
@@ -9,7 +9,6 @@ use green_switch_netguard::{
     AtomicSnapshotStore, EphemeralNetworkLease, LeaseConfig, LeaseStatus, RestoreReport,
 };
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -94,7 +93,6 @@ pub struct RunningEngine {
     lease: Arc<Mutex<Option<EphemeralNetworkLease>>>,
     backup_path: PathBuf,
     handle: EngineHandle,
-    dns_task: tokio::task::JoinHandle<Result<(), EngineError>>,
     tunnel_task: tokio::task::JoinHandle<()>,
     power_task: tokio::task::JoinHandle<()>,
     power_watcher: green_switch_netguard::darwin_power::PowerNetworkWatcher,
@@ -102,12 +100,12 @@ pub struct RunningEngine {
 
 #[cfg(target_os = "macos")]
 impl RunningEngine {
-    /// Atomik ağ yedeğini alır, `utun` + bellek içi Split-DNS + `smoltcp` TLS parçalama motorunu başlatır.
+    /// Atomik ağ yedeğini alır, `utun` + tünel içi Split-DNS (`198.18.0.2:53`) + `smoltcp` TLS parçalama motorunu başlatır.
     pub async fn start(config: EngineConfig) -> Result<Self, EngineError> {
         config.door.validate()?;
         let tls_config = Arc::new(build_native_tls_config()?);
 
-        // 1. Atomik yedekleme + `utun` + ephemeral `SCDynamicStore` Split-DNS kiralamasını al
+        // 1. Atomik yedekleme + `utun` (`198.18.0.1 <-> 198.18.0.2`) + ephemeral `SCDynamicStore` Split-DNS kiralamasını al
         let raw_lease = EphemeralNetworkLease::acquire(LeaseConfig {
             door: config.door.clone(),
             backup_path: config.backup_path.clone(),
@@ -122,7 +120,7 @@ impl RunningEngine {
         let counters = Arc::new(TunnelCounters::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // 2. `198.18.0.1:53` yerel Split-DNS sunucusunu başlat (yalnızca aktif kapı alan adları!)
+        // 2. Tünel içi (`198.18.0.2:53`) Split-DNS bağlamı (port 53 çakışması sıfır!)
         let dns_ctx = Arc::new(LocalSplitDnsContext {
             allowed_domains: config.door.routing_scope.domains.clone(),
             fake_ip_table: Arc::clone(&fake_ip_table),
@@ -130,15 +128,8 @@ impl RunningEngine {
             queries_handled: Arc::clone(&dns_queries_handled),
             queries_refused: Arc::clone(&dns_queries_refused),
         });
-        let dns_rx = shutdown_rx.clone();
-        let dns_task = tokio::spawn(run_local_split_dns_server(
-            Ipv4Addr::new(198, 18, 0, 1),
-            53,
-            dns_ctx,
-            dns_rx,
-        ));
 
-        // 3. `utun` asenkron `kqueue` tüneli (`smoltcp` + RFC 8446 2-bayt TLS parçalama + UDP NAT)
+        // 3. `utun` asenkron `kqueue` tüneli (Split-DNS + `smoltcp` RFC 8446 2-bayt TLS parçalama + UDP NAT)
         let utun_io = crate::utun_io::AsyncUtunIo::from_duplicated_fd(utun_raw_fd)?;
         let tunnel_table = Arc::clone(&fake_ip_table);
         let tunnel_counters = Arc::clone(&counters);
@@ -147,6 +138,7 @@ impl RunningEngine {
         let tunnel_task = tokio::spawn(run_utun_tunnel(
             utun_io,
             tunnel_table,
+            dns_ctx,
             split_mode,
             tunnel_counters,
             tunnel_rx,
@@ -201,7 +193,6 @@ impl RunningEngine {
             lease,
             backup_path: config.backup_path,
             handle,
-            dns_task,
             tunnel_task,
             power_task,
             power_watcher,
@@ -233,11 +224,9 @@ impl RunningEngine {
         self.handle.request_shutdown();
         self.power_watcher.stop();
 
-        // Önce tünel ve DNS görevlerinin bitmesini bekle (çoğaltılmış utun FD'si burada kapanır!)
+        // Önce tünel görevinin bitmesini bekle (çoğaltılmış utun FD'si burada kapanır!)
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.tunnel_task).await;
         self.tunnel_task.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.dns_task).await;
-        self.dns_task.abort();
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.power_task).await;
         self.power_task.abort();
 
