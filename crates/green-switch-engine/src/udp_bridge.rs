@@ -121,11 +121,11 @@ pub fn build_ipv4_udp_packet(
 
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([pair[0], pair[1]])));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &pair in chunks {
+        sum = sum.wrapping_add(u32::from(u16::from_be_bytes(pair)));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum = sum.wrapping_add(u32::from(last) << 8);
     }
     while (sum >> 16) != 0 {
@@ -145,11 +145,11 @@ fn udp_ipv4_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8]) -> 
     sum += 17_u32; // UDP protocol
     sum += u32::try_from(udp_segment.len()).unwrap_or(0);
 
-    let mut chunks = udp_segment.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (chunks, remainder) = udp_segment.as_chunks::<2>();
+    for &pair in chunks {
+        sum += u32::from(u16::from_be_bytes(pair));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum += u32::from(last) << 8;
     }
     while (sum >> 16) != 0 {

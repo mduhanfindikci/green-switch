@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Green Switch — Apple Silicon (aarch64-apple-darwin) Release Packaging & SHA-256 Script
 #
-# Local free / ad-hoc build:
+# Local unsigned / ad-hoc build (free, no Apple Developer Program required):
 #   ./scripts/package-macos-arm64.sh
 #
 # Optional Apple Developer ID signing (if you hold a Developer ID certificate):
@@ -12,22 +12,31 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 TARGET="aarch64-apple-darwin"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/GreenSwitch.app"
 ZIP_PATH="$DIST_DIR/GreenSwitch-${VERSION}-${TARGET}.zip"
 SHA_FILE="$DIST_DIR/SHA256SUMS.txt"
 
+# Fail immediately if Cargo.toml or tauri.conf.json version diverges from this script.
+CARGO_VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "$ROOT_DIR/Cargo.toml")"
+TAURI_VERSION="$(awk -F'"' '/"version": "/ { print $4; exit }' "$ROOT_DIR/apps/yesil-anahtar/src-tauri/tauri.conf.json")"
+if [[ "$CARGO_VERSION" != "$VERSION" || "$TAURI_VERSION" != "$VERSION" ]]; then
+  echo "ERROR: Version mismatch! script=${VERSION} Cargo.toml=${CARGO_VERSION} tauri.conf.json=${TAURI_VERSION}" >&2
+  exit 1
+fi
+
 CARGO_FLAGS=()
 if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
   CARGO_FLAGS+=(--offline)
 fi
 
-echo "==> [1/6] Running strict Clippy security & quality gate..."
+echo "==> [1/6] Running strict rustfmt & Clippy security gate..."
+cargo fmt -- --check
 cargo clippy "${CARGO_FLAGS[@]}" --all-targets -- -D warnings
 
-echo "==> [2/6] Building Apple Silicon (${TARGET}) Release binaries..."
+echo "==> [2/6] Building Apple Silicon (${TARGET}) Release binaries (v${VERSION})..."
 cargo build "${CARGO_FLAGS[@]}" --release --target "$TARGET" \
   -p green-switch-app \
   -p green-switch-helper \
@@ -94,8 +103,10 @@ EOF
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"
 
 echo "==> [4/6] Applying code signature..."
+SIGNING_STATUS="ad-hoc signed (NOT Developer ID signed, NOT Apple notarized)"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   echo "    Signing with Developer ID: $APPLE_SIGNING_IDENTITY"
+  SIGNING_STATUS="Developer ID signed ($APPLE_SIGNING_IDENTITY)"
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
     "$APP_BUNDLE/Contents/MacOS/green-switch-helper"
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
@@ -103,7 +114,7 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
     "$APP_BUNDLE"
 else
-  echo "    Applying local ad-hoc signature (codesign --sign -)..."
+  echo "    Applying local ad-hoc signature (codesign --sign -) — unsigned/unnotarized distribution..."
   codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
@@ -112,21 +123,22 @@ codesign --verify --deep --strict "$APP_BUNDLE"
 echo "==> [5/6] Creating distribution archive (.zip)..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 
-echo "==> [6/6] Generating SHA-256 checksums..."
+echo "==> [6/6] Generating & verifying SHA-256 checksums..."
 {
-  shasum -a 256 "$ZIP_PATH" | sed "s|$DIST_DIR/||"
-  shasum -a 256 "$APP_BUNDLE/Contents/MacOS/green-switch" | sed "s|$DIST_DIR/||"
-  shasum -a 256 "$APP_BUNDLE/Contents/MacOS/green-switch-helper" | sed "s|$DIST_DIR/||"
-  shasum -a 256 "$RELEASE_BIN_DIR/green-switch-diag" | sed "s|$RELEASE_BIN_DIR/|cli/|"
-  shasum -a 256 "$RELEASE_BIN_DIR/green-switch-guard" | sed "s|$RELEASE_BIN_DIR/|cli/|"
+  (cd "$DIST_DIR" && shasum -a 256 "$(basename "$ZIP_PATH")")
+  (cd "$DIST_DIR" && shasum -a 256 "GreenSwitch.app/Contents/MacOS/green-switch")
+  (cd "$DIST_DIR" && shasum -a 256 "GreenSwitch.app/Contents/MacOS/green-switch-helper")
 } > "$SHA_FILE"
+
+(cd "$DIST_DIR" && shasum -a 256 -c "$(basename "$SHA_FILE")")
 
 echo ""
 echo "================================================================"
-echo "  PACKAGING COMPLETE"
+echo "  PACKAGING COMPLETE (v${VERSION})"
 echo "================================================================"
 echo "App Bundle : $APP_BUNDLE"
 echo "Archive    : $ZIP_PATH"
 echo "Checksums  : $SHA_FILE"
+echo "Signing    : $SIGNING_STATUS"
 echo ""
 cat "$SHA_FILE"

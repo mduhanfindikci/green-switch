@@ -426,24 +426,26 @@ async fn reconcile_engine_locked(
             .any(|p| p.enabled && p.only_when_app_running)
     };
 
-    if allow_elevation_prompt && desired_door.is_none() && any_waiting_for_app {
-        if let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await {
-            {
-                let mut guard = state.lock_state();
-                guard.helper_connected = false;
-                guard.last_error = Some(err_msg.clone());
-                if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
-                    for d in &mut guard.preferences.doors {
-                        d.enabled = false;
-                    }
-                    let _ = save_preferences(&guard.preferences);
-                    guard.visual_state = TrayVisualState::Gray;
-                } else {
-                    guard.visual_state = TrayVisualState::Red;
+    if allow_elevation_prompt
+        && desired_door.is_none()
+        && any_waiting_for_app
+        && let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await
+    {
+        {
+            let mut guard = state.lock_state();
+            guard.helper_connected = false;
+            guard.last_error = Some(err_msg.clone());
+            if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
+                for d in &mut guard.preferences.doors {
+                    d.enabled = false;
                 }
+                let _ = save_preferences(&guard.preferences);
+                guard.visual_state = TrayVisualState::Gray;
+            } else {
+                guard.visual_state = TrayVisualState::Red;
             }
-            return emit_state_update(app, state).await;
         }
+        return emit_state_update(app, state).await;
     }
 
     if desired_door == currently_active {
@@ -489,27 +491,27 @@ async fn reconcile_engine_locked(
             }
             emit_state_update(app, state).await;
 
-            if allow_elevation_prompt {
-                if let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await {
-                    {
-                        let mut guard = state.lock_state();
-                        guard.busy_message = None;
-                        guard.helper_connected = false;
-                        guard.active_door_id = None;
-                        for d in &mut guard.preferences.doors {
-                            d.enabled = false;
-                        }
-                        let _ = save_preferences(&guard.preferences);
-                        guard.last_error = Some(err_msg.clone());
-                        guard.visual_state =
-                            if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
-                                TrayVisualState::Gray
-                            } else {
-                                TrayVisualState::Red
-                            };
+            if allow_elevation_prompt
+                && let Err(err_msg) = ensure_helper_running(&state.helper, &lang).await
+            {
+                {
+                    let mut guard = state.lock_state();
+                    guard.busy_message = None;
+                    guard.helper_connected = false;
+                    guard.active_door_id = None;
+                    for d in &mut guard.preferences.doors {
+                        d.enabled = false;
                     }
-                    return emit_state_update(app, state).await;
+                    let _ = save_preferences(&guard.preferences);
+                    guard.last_error = Some(err_msg.clone());
+                    guard.visual_state =
+                        if err_msg.contains("iptal edildi") || err_msg.contains("canceled") {
+                            TrayVisualState::Gray
+                        } else {
+                            TrayVisualState::Red
+                        };
                 }
+                return emit_state_update(app, state).await;
             }
 
             match state
@@ -642,15 +644,14 @@ async fn get_ui_state(
     {
         let mut guard = state.lock_state();
         guard.helper_connected = true;
-        if let Some(ref active_id) = active_door_id {
-            if let Some(d) = guard
+        if let Some(ref active_id) = active_door_id
+            && let Some(d) = guard
                 .preferences
                 .doors
                 .iter_mut()
                 .find(|d| d.door_id == *active_id)
-            {
-                d.enabled = true;
-            }
+        {
+            d.enabled = true;
         }
         guard.active_door_id = active_door_id;
         guard.lease_status = lease_status;
@@ -917,16 +918,14 @@ async fn execute_uninstall(
     // ve ağ ayarlarını temizler; kullanıcı dizinine asla root ile dokunulmaz.
     let system_report: Option<UninstallExecutionReport> =
         if helper_alive || plan.needs_root_for_existing {
-            if !helper_alive {
-                if let Err(err) = ensure_helper_running(&state.helper, &lang).await {
-                    {
-                        let mut guard = state.lock_state();
-                        guard.busy_message = None;
-                        guard.visual_state = TrayVisualState::Gray;
-                    }
-                    emit_state_update(&app, &state).await;
-                    return Err(err);
+            if !helper_alive && let Err(err) = ensure_helper_running(&state.helper, &lang).await {
+                {
+                    let mut guard = state.lock_state();
+                    guard.busy_message = None;
+                    guard.visual_state = TrayVisualState::Gray;
                 }
+                emit_state_update(&app, &state).await;
+                return Err(err);
             }
             match state
                 .helper

@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned to the verified local & Cargo.lock v4 toolchain (no unverified upgrades).
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["aarch64-apple-darwin"]

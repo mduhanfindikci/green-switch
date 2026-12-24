@@ -6,32 +6,69 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   verify-macos-arm64:
-    name: Clippy, Tests, Security & SPDX Audit
+    name: Format, Clippy, Tests, Security, License & Release Package
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: aarch64-apple-darwin
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt -- --check
 
       - name: Strict Clippy check (zero warnings)
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run full workspace unit tests
         run: cargo test
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Rust dependencies for known vulnerabilities (cargo audit)
+        run: cargo audit
+
+      - name: Secret & credential scan
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          patterns = [
+              ("Private Key Header", re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")),
+              ("GitHub Token", re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+              ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("Generic Secret Assignment", re.compile(r"(?i)(api_key|secret_key|password|token)\s*[:=]\s*[\"'][A-Za-z0-9_\-]{20,}[\"']")),
+          ]
+          skip_dirs = {".git", "target", "dist"}
+          hits = []
+          for p in pathlib.Path(".").rglob("*"):
+              if not p.is_file() or any(part in skip_dirs for part in p.parts):
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+              except OSError:
+                  continue
+              for label, pat in patterns:
+                  for m in pat.finditer(text):
+                      hits.append((str(p), label))
+          if hits:
+              print("POTENTIAL SECRETS DETECTED:", hits)
+              sys.exit(1)
+          print("Secret scan passed (0 matches).")
+          PY
 
       - name: Audit SPDX licenses (zero copyleft/proprietary)
         run: |
@@ -62,3 +99,13 @@ jobs:
 
       - name: Check packaging script syntax
         run: bash -n scripts/package-macos-arm64.sh
+
+      - name: Build & verify Apple Silicon release bundle
+        run: |
+          ./scripts/package-macos-arm64.sh
+          test -d dist/GreenSwitch.app
+          test -s dist/GreenSwitch-*.zip
+          test -s dist/SHA256SUMS.txt
+          plutil -lint dist/GreenSwitch.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/GreenSwitch.app
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
