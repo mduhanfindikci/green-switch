@@ -630,7 +630,22 @@ impl UninstallEngine {
                 }
             }
 
-            // 4. Kapsam ve izinli yol koruyucusundan geçirerek dosyaları/klasörleri sil
+            // 4. Kapsam ve izinli yol koruyucusundan geçirerek `openat`/`O_NOFOLLOW` ile sil (A4)
+            let sys_anchor = options
+                .paths
+                .etc_resolver_dir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let user_anchor = options
+                .paths
+                .user_app_support
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+
             for item in &plan.artifacts {
                 if !item.exists || item.kind == ArtifactKind::ManagedResolverFile {
                     continue;
@@ -646,11 +661,27 @@ impl UninstallEngine {
                         item.path.display().to_string(),
                     ));
                 }
-                match remove_path_safely(&item.path) {
+                let anchor: &Path = if item.requires_root {
+                    &sys_anchor
+                } else if let Some(ref uh) = user_anchor {
+                    uh.as_path()
+                } else {
+                    return Err(NetGuardError::UnsafeUninstallPath(
+                        item.path.display().to_string(),
+                    ));
+                };
+                let allow_socket = item.kind == ArtifactKind::RuntimeSocket;
+                match remove_path_safely(anchor, &item.path, allow_socket) {
                     Ok(true) => removed_paths.push(item.path.clone()),
                     Ok(false) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
                         skipped_permission_denied.push(item.path.clone());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                        return Err(NetGuardError::UnsafeUninstallPath(format!(
+                            "{} ({err})",
+                            item.path.display()
+                        )));
                     }
                     Err(err) => return Err(NetGuardError::Io(err)),
                 }
@@ -766,7 +797,13 @@ pub fn is_allowed_uninstall_path(path: &Path) -> bool {
     )
 }
 
-fn remove_path_safely(path: &Path) -> std::io::Result<bool> {
+#[cfg(unix)]
+fn remove_path_safely(anchor: &Path, path: &Path, allow_socket: bool) -> std::io::Result<bool> {
+    crate::safe_fs::remove_path_anchored(anchor, path, allow_socket)
+}
+
+#[cfg(not(unix))]
+fn remove_path_safely(_anchor: &Path, path: &Path, _allow_socket: bool) -> std::io::Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -778,7 +815,6 @@ fn remove_path_safely(path: &Path) -> std::io::Result<bool> {
     } else if meta.is_dir() {
         fs::remove_dir_all(path)?;
     } else {
-        // Unix domain socket vb.
         fs::remove_file(path)?;
     }
     Ok(true)
@@ -1161,6 +1197,45 @@ mod tests {
             assert!(rep.removed_paths.is_empty());
             assert!(rep.proof.residual_files.is_empty());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a4_regression_intermediate_dir_symlink_must_not_delete_victim_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("gs_a4_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let user_home = base.join("home");
+        let victim_dir = base.join("victim_caches");
+        let victim_target = victim_dir.join(APP_IDENTIFIER);
+        let victim_file = victim_target.join("precious.txt");
+
+        assert!(fs::create_dir_all(user_home.join("Library")).is_ok());
+        assert!(fs::create_dir_all(&victim_target).is_ok());
+        assert!(fs::write(&victim_file, "DO NOT DELETE").is_ok());
+
+        // Saldırı: `home/Library/Caches` ara dizini, mağdur dizine symlink!
+        assert!(symlink(&victim_dir, user_home.join("Library/Caches")).is_ok());
+
+        let opts = UninstallOptions {
+            dry_run: false,
+            include_app_bundle: false,
+            scope: UninstallScope::UserOnly,
+            paths: UninstallRoots::user_only_from_home(&user_home),
+        };
+        let res = UninstallEngine::execute(&opts);
+        assert!(
+            matches!(res, Err(NetGuardError::UnsafeUninstallPath(_))),
+            "intermediate dir symlink must be rejected with UnsafeUninstallPath, got {res:?}"
+        );
+
+        assert!(
+            victim_file.exists(),
+            "intermediate directory symlink attack MUST NOT follow symlink and delete victim files!"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

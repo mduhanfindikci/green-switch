@@ -5,6 +5,7 @@ use crate::transparency::{SystemDiffReport, compute_system_diff};
 use crate::{LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER};
 use green_switch_core::profile::DoorProfile;
 use serde::{Deserialize, Serialize};
+#[cfg(any(not(unix), test))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -256,38 +257,58 @@ pub fn restore_and_verify_with_baseline(
     })
 }
 
-/// Yalnızca `# managed-by: tr.yesilanahtar` işaretini taşıyan `/etc/resolver/*` dosyalarını siler.
-/// Kullanıcının kendi oluşturduğu resolver dosyalarına kesinlikle dokunmaz!
+/// Yalnızca `# managed-by: com.greenswitch.app` (veya eski `tr.yesilanahtar`) işaretini
+/// taşıyan `/etc/resolver/*` normal dosyalarını `openat`/`O_NOFOLLOW`/`unlinkat` ile siler.
+/// Kullanıcının kendi oluşturduğu resolver dosyalarına, symlink'lere ve FIFO'lara dokunmaz.
 pub fn cleanup_managed_resolver_files(resolver_dir: &Path) -> Result<Vec<String>, NetGuardError> {
-    let mut removed = Vec::new();
-    let Ok(entries) = fs::read_dir(resolver_dir) else {
-        return Ok(removed);
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+    #[cfg(unix)]
+    {
+        let anchor = if resolver_dir == Path::new("/etc/resolver") {
+            Path::new("/")
+        } else {
+            resolver_dir.parent().unwrap_or_else(|| Path::new("/"))
         };
-        // Sembolik bağlantıları asla takip edip silme
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if content.contains(RESOLVER_MANAGED_MARKER)
-            || content.contains(LEGACY_RESOLVER_MANAGED_MARKER)
-        {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                fs::remove_file(&path)?;
-                removed.push(name.to_string());
-            }
+        let markers = [RESOLVER_MANAGED_MARKER, LEGACY_RESOLVER_MANAGED_MARKER];
+        match crate::safe_fs::remove_managed_files_in_dir_anchored(anchor, resolver_dir, &markers) {
+            Ok(removed) => Ok(removed),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Err(
+                NetGuardError::UnsafeUninstallPath(format!("{} ({err})", resolver_dir.display())),
+            ),
+            Err(err) => Err(NetGuardError::Io(err)),
         }
     }
 
-    removed.sort();
-    Ok(removed)
+    #[cfg(not(unix))]
+    {
+        let mut removed = Vec::new();
+        let Ok(entries) = fs::read_dir(resolver_dir) else {
+            return Ok(removed);
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if content.contains(RESOLVER_MANAGED_MARKER)
+                || content.contains(LEGACY_RESOLVER_MANAGED_MARKER)
+            {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    fs::remove_file(&path)?;
+                    removed.push(name.to_string());
+                }
+            }
+        }
+
+        removed.sort();
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]

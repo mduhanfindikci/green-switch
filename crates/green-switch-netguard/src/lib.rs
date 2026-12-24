@@ -9,6 +9,8 @@
 pub mod atomic_store;
 pub mod error;
 pub mod lease;
+#[cfg(unix)]
+pub mod safe_fs;
 pub mod snapshot;
 pub mod transparency;
 pub mod uninstall;
