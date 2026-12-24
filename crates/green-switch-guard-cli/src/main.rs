@@ -150,7 +150,10 @@ fn cmd_snapshot(backup_path: &std::path::Path, save: bool, as_json: bool) -> Exi
             "198.18.0.1 Rota Arayüzü : {}",
             snap.split_cidr_route_interface.as_deref().unwrap_or("-")
         );
-        println!("Mevcut utun Arayüzleri  : {:?}", snap.existing_utun_interfaces);
+        println!(
+            "Mevcut utun Arayüzleri  : {:?}",
+            snap.existing_utun_interfaces
+        );
         println!(
             "Yeşil Anahtar SC-DNS    : {}",
             if snap.green_switch_sc_dns_present {
@@ -274,10 +277,19 @@ async fn cmd_lease_test(
         println!("================================================================");
         println!("  EPHEMERAL KİRALAMA AKTİF (PID: {})", std::process::id());
         println!("================================================================");
-        println!("utun Arayüzü            : {} ({})", status.utun_interface, status.utun_local_ipv4);
+        println!(
+            "utun Arayüzü            : {} ({})",
+            status.utun_interface, status.utun_local_ipv4
+        );
         println!("Split-Routing Alt Ağı   : {}", status.split_cidr);
-        println!("198.18.0.1 Rotası       : {:?}", status.split_traffic_interface);
-        println!("Normal Trafik (1.1.1.1) : {:?} (DOKUNULMADI)", status.normal_traffic_interface);
+        println!(
+            "198.18.0.1 Rotası       : {:?}",
+            status.split_traffic_interface
+        );
+        println!(
+            "Normal Trafik (1.1.1.1) : {:?} (DOKUNULMADI)",
+            status.normal_traffic_interface
+        );
         println!(
             "Genel Sistem DNS        : {}",
             if status.primary_dns_untouched {
@@ -298,15 +310,23 @@ async fn cmd_lease_test(
         println!("Atomik Yedek            : {}", status.backup_path.display());
         println!();
         if duration_secs == 0 {
-            println!("Çökme testi için başka bir terminalden `sudo kill -9 {}` gönderebilir,", std::process::id());
-            println!("Mac'i uyutup uyandırabilir veya temiz çıkış için Ctrl+C'ye basabilirsiniz...");
+            println!(
+                "Çökme testi için başka bir terminalden `sudo kill -9 {}` gönderebilir,",
+                std::process::id()
+            );
+            println!(
+                "Mac'i uyutup uyandırabilir veya temiz çıkış için Ctrl+C'ye basabilirsiniz..."
+            );
         } else {
-            println!("{duration_secs} saniye boyunca uyku/uyanma + ağ olayları dinleniyor (Ctrl+C ile erken çıkılabilir)...");
+            println!(
+                "{duration_secs} saniye boyunca uyku/uyanma + ağ olayları dinleniyor (Ctrl+C ile erken çıkılabilir)..."
+            );
         }
     }
 
     #[cfg(target_os = "macos")]
-    let (mut watcher, mut power_rx) = green_switch_netguard::darwin_power::PowerNetworkWatcher::start();
+    let (mut watcher, mut power_rx) =
+        green_switch_netguard::darwin_power::PowerNetworkWatcher::start();
 
     let sleep_fut = async {
         if duration_secs == 0 {
@@ -414,13 +434,22 @@ fn cmd_restore(backup_path: &std::path::Path, as_json: bool) -> ExitCode {
                 println!("  AĞI İLK HALİNE DÖNDÜRME RAPORU");
                 println!("================================================================");
                 println!("Özet                       : {}", report.summary_tr);
-                println!("SC-DNS Anahtarı Temizlendi : {}", report.removed_sc_dns_keys);
-                println!("Split Rota Temizlendi      : {}", report.removed_split_route);
+                println!(
+                    "SC-DNS Anahtarı Temizlendi : {}",
+                    report.removed_sc_dns_keys
+                );
+                println!(
+                    "Split Rota Temizlendi      : {}",
+                    report.removed_split_route
+                );
                 println!(
                     "Yönetilen /etc/resolver    : {:?}",
                     report.removed_managed_resolver_files
                 );
-                println!("Yedek Dosyası Temizlendi   : {}", report.removed_backup_file);
+                println!(
+                    "Yedek Dosyası Temizlendi   : {}",
+                    report.removed_backup_file
+                );
                 println!(
                     "Başlangıç Doğrulaması      : {}",
                     if report.baseline_verified_after_restore {
@@ -488,7 +517,10 @@ fn cmd_uninstall(confirm: bool, include_app: bool, as_json: bool) -> ExitCode {
                 println!("  KALINTISIZ KALDIRMA TAMAMLANDI");
             }
             println!("================================================================");
-            println!("Silinen Yollar             : {}", report.removed_paths.len());
+            println!(
+                "Silinen Yollar             : {}",
+                report.removed_paths.len()
+            );
             for p in &report.removed_paths {
                 println!("  - {}", p.display());
             }
@@ -526,7 +558,14 @@ fn cmd_verify_zero_residue(include_app: bool, as_json: bool) -> ExitCode {
     println!("================================================================");
     println!("  SIFIR KALINTI KANITI (ZeroResidueProof)");
     println!("================================================================");
-    println!("Durum      : {}", if proof.clean { "TEMİZ (0 kalıntı)" } else { "KALINTI VAR" });
+    println!(
+        "Durum      : {}",
+        if proof.clean {
+            "TEMİZ (0 kalıntı)"
+        } else {
+            "KALINTI VAR"
+        }
+    );
     println!("Özet       : {}", proof.summary_tr);
     if !proof.residual_files.is_empty() {
         println!("Kalan Dosyalar:");

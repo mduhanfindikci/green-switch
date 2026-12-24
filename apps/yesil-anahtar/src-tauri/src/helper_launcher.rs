@@ -174,7 +174,9 @@ mod tests {
 
     #[test]
     fn shell_and_applescript_escaping_handle_spaces_safely() {
-        let quoted = shell_single_quote("/Users/duhan/Projeler/green switch/target/debug/green-switch-helper");
+        let quoted = shell_single_quote(
+            "/Users/duhan/Projeler/green switch/target/debug/green-switch-helper",
+        );
         assert_eq!(
             quoted,
             "'/Users/duhan/Projeler/green switch/target/debug/green-switch-helper'"

@@ -1,8 +1,8 @@
-use crate::{LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER};
 use crate::atomic_store::AtomicSnapshotStore;
 use crate::error::NetGuardError;
 use crate::snapshot::{NetworkBaselineSnapshot, capture_network_baseline, read_scutil_dns_text};
 use crate::transparency::{SystemDiffReport, compute_system_diff};
+use crate::{LEGACY_RESOLVER_MANAGED_MARKER, RESOLVER_MANAGED_MARKER};
 use green_switch_core::profile::DoorProfile;
 use serde::{Deserialize, Serialize};
 use std::fs;

@@ -169,7 +169,10 @@ mod tests {
 
         assert!(FakeIpTable::is_domain_allowed("discord.com", &allowed));
         assert!(FakeIpTable::is_domain_allowed("DISCORD.COM.", &allowed));
-        assert!(FakeIpTable::is_domain_allowed("status.discord.com", &allowed));
+        assert!(FakeIpTable::is_domain_allowed(
+            "status.discord.com",
+            &allowed
+        ));
         assert!(FakeIpTable::is_domain_allowed(
             "rotterdam10542.discord.media",
             &allowed
@@ -205,7 +208,10 @@ mod tests {
         );
 
         let reverse = table.lookup_by_fake_ip(e1.fake_ip);
-        assert_eq!(reverse.as_ref().map(|e| e.domain.as_str()), Some("discord.com"));
+        assert_eq!(
+            reverse.as_ref().map(|e| e.domain.as_str()),
+            Some("discord.com")
+        );
         assert_eq!(reverse.map(|e| e.real_ips), Some(vec![ip1, ip2]));
     }
 }

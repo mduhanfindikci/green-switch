@@ -6,7 +6,9 @@ use crate::utun_io::AsyncUtunIo;
 use green_switch_core::diagnostics::types::ClientHelloSplitMode;
 use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
+use smoltcp::socket::tcp::{
+    Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
+};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
 use std::collections::{HashMap, VecDeque};
@@ -80,7 +82,10 @@ impl Device for UtunPhyDevice {
     type RxToken<'a> = VecRxToken;
     type TxToken<'a> = VecTxToken<'a>;
 
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
         Some((VecRxToken(pkt), VecTxToken(&mut self.tx_queue)))
     }
@@ -336,9 +341,10 @@ fn maybe_prepare_tcp_listener(
     counters
         .tcp_connections_opened
         .fetch_add(1, Ordering::Relaxed);
-    counters
-        .tcp_connections_active
-        .store(u64::try_from(bridges.len() + 1).unwrap_or(0), Ordering::Relaxed);
+    counters.tcp_connections_active.store(
+        u64::try_from(bridges.len() + 1).unwrap_or(0),
+        Ordering::Relaxed,
+    );
 
     tuple_index.insert(tuple, handle);
     bridges.insert(

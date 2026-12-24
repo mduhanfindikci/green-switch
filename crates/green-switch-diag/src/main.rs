@@ -82,10 +82,17 @@ fn print_human_report(report: &DiagnosticReport, show_trace: bool) {
     println!("================================================================");
     println!("  YEŞİL ANAHTAR — SALT OKUNUR TEŞHİS RAPORU (Aşama 2)");
     println!("================================================================");
-    println!("Kapı Profili       : {} ({})", report.door_title_tr, report.door_id);
+    println!(
+        "Kapı Profili       : {} ({})",
+        report.door_title_tr, report.door_id
+    );
     println!(
         "Güvenlik Garantisi : Salt okunur={} | Disk yazımı={} bayt | Root CA=YOK",
-        if report.read_only_guarantee { "EVET" } else { "HAYIR" },
+        if report.read_only_guarantee {
+            "EVET"
+        } else {
+            "HAYIR"
+        },
         report.disk_writes_performed
     );
     println!("Toplam Süre        : {} ms", report.duration_ms);
@@ -222,7 +229,10 @@ fn print_human_report(report: &DiagnosticReport, show_trace: bool) {
 
     if show_trace {
         println!();
-        println!("--- BELLEK İÇİ OLAY İZİ (Diske Yazılmadı, {} kayıt) ---", report.events.len());
+        println!(
+            "--- BELLEK İÇİ OLAY İZİ (Diske Yazılmadı, {} kayıt) ---",
+            report.events.len()
+        );
         for ev in &report.events {
             println!(
                 "  +{:>5} ms [{:?}/{:?}] {}",
@@ -242,7 +252,9 @@ fn format_tls_outcome(outcome: Option<&TlsProbeOutcome>) -> String {
         Some(TlsProbeOutcome::TcpReset { rtt_ms }) => format!("TCP RST ({rtt_ms} ms - DPI)"),
         Some(TlsProbeOutcome::TimedOut) => "ZAMAN AŞIMI (Sessiz DPI)".to_string(),
         Some(TlsProbeOutcome::UnexpectedEof { rtt_ms }) => format!("ANİ KAPATMA ({rtt_ms} ms)"),
-        Some(TlsProbeOutcome::CertificateMismatch { .. }) => "SERTİFİKA UYUMSUZ (Engel/MITM)".to_string(),
+        Some(TlsProbeOutcome::CertificateMismatch { .. }) => {
+            "SERTİFİKA UYUMSUZ (Engel/MITM)".to_string()
+        }
         Some(TlsProbeOutcome::OtherError { detail }) => format!("HATA ({detail})"),
         None => "-".to_string(),
     }

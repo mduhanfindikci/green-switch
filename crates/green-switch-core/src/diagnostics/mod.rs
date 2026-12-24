@@ -25,8 +25,7 @@ use std::time::{Duration, Instant};
 /// Sisteme tek bir ayar bile dokunmadan, diske tek bayt log yazmadan tam katman bazlı teşhis çalıştırır.
 pub async fn run_diagnostics(options: DiagnosticOptions) -> Result<DiagnosticReport, CoreError> {
     let started = Instant::now();
-    let profile =
-        find_door(&options.door_id).ok_or(CoreError::DoorNotFound(options.door_id))?;
+    let profile = find_door(&options.door_id).ok_or(CoreError::DoorNotFound(options.door_id))?;
     profile.validate()?;
 
     let log = InMemoryRingLog::default();
@@ -82,7 +81,10 @@ pub async fn run_diagnostics(options: DiagnosticOptions) -> Result<DiagnosticRep
     let verdict = compute_verdict(&baseline, &dns, &tcp_tls, &udp_voice);
     log.info(
         DiagnosticLayer::Summary,
-        format!("Teşhis kararı: {:?} — {}", verdict.code, verdict.headline_tr),
+        format!(
+            "Teşhis kararı: {:?} — {}",
+            verdict.code, verdict.headline_tr
+        ),
     );
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

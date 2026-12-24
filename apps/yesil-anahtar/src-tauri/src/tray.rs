@@ -54,7 +54,11 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<Menu<tauri::Wry>, taur
     let (lbl_toggle, lbl_restore, lbl_quit) = if lang == "en" {
         ("Show / Hide Panel", "Restore Network", "Quit Green Switch")
     } else {
-        ("Paneli Göster / Gizle", "Ağı İlk Haline Döndür", "Green Switch'ten Çık")
+        (
+            "Paneli Göster / Gizle",
+            "Ağı İlk Haline Döndür",
+            "Green Switch'ten Çık",
+        )
     };
 
     let open_item = MenuItem::with_id(app, "tray_toggle_window", lbl_toggle, true, None::<&str>)?;

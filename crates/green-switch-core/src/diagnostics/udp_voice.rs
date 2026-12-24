@@ -71,7 +71,10 @@ pub fn parse_stun_binding_response(
         if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS && val.len() >= 8 && val[1] == 0x01 {
             let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
             let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
-            return Ok(Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport)));
+            return Ok(Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(xip)),
+                xport,
+            )));
         } else if attr_type == STUN_ATTR_MAPPED_ADDRESS && val.len() >= 8 && val[1] == 0x01 {
             let port = u16::from_be_bytes([val[2], val[3]]);
             let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
@@ -110,7 +113,10 @@ pub fn parse_discord_ip_discovery_response(buf: &[u8]) -> Result<SocketAddr, Str
         ));
     }
     let ip_slice = &buf[8..72];
-    let nul_pos = ip_slice.iter().position(|&b| b == 0).unwrap_or(ip_slice.len());
+    let nul_pos = ip_slice
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ip_slice.len());
     let ip_str = std::str::from_utf8(&ip_slice[..nul_pos])
         .map_err(|_| "Yanıt IP alanı geçerli UTF-8 değil".to_string())?;
     let ip: IpAddr = ip_str

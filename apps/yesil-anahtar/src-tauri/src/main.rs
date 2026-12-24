@@ -266,7 +266,8 @@ impl AppState {
                     if is_en {
                         (
                             "Standby — activates when Discord opens.".to_string(),
-                            "No network settings changed yet; everything runs normally.".to_string(),
+                            "No network settings changed yet; everything runs normally."
+                                .to_string(),
                         )
                     } else {
                         (
@@ -335,7 +336,10 @@ async fn reconcile_engine_locked(
 
     let (door_prefs, currently_active) = {
         let guard = state.lock_state();
-        (guard.preferences.doors.clone(), guard.active_door_id.clone())
+        (
+            guard.preferences.doors.clone(),
+            guard.active_door_id.clone(),
+        )
     };
 
     let desired_door: Option<String> = tokio::task::spawn_blocking(move || {
@@ -567,7 +571,10 @@ async fn reconcile_engine_locked(
 }
 
 #[tauri::command]
-async fn get_ui_state(app: AppHandle, state: State<'_, AppState>) -> Result<UiStateSnapshot, String> {
+async fn get_ui_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UiStateSnapshot, String> {
     if state.helper.ping().await
         && let Ok(HelperResponse::Status {
             active_door_id,
@@ -590,7 +597,8 @@ async fn get_ui_state(app: AppHandle, state: State<'_, AppState>) -> Result<UiSt
         guard.active_door_id = active_door_id;
         guard.lease_status = lease_status;
         guard.stats = stats;
-        if guard.visual_state != TrayVisualState::Yellow && guard.visual_state != TrayVisualState::Red
+        if guard.visual_state != TrayVisualState::Yellow
+            && guard.visual_state != TrayVisualState::Red
         {
             guard.visual_state = if guard.active_door_id.is_some() {
                 TrayVisualState::Green

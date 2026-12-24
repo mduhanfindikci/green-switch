@@ -45,7 +45,9 @@ async fn main() -> ExitCode {
         "sni-record" => ClientHelloSplitMode::TlsRecordFragmentSni,
         "tcp-split" => ClientHelloSplitMode::TcpSegmentSplitSni,
         other => {
-            eprintln!("Geçersiz --split-mode '{other}'. Geçerliler: tiny-record, sni-record, tcp-split");
+            eprintln!(
+                "Geçersiz --split-mode '{other}'. Geçerliler: tiny-record, sni-record, tcp-split"
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -69,9 +71,15 @@ async fn main() -> ExitCode {
     println!("================================================================");
     if let Ok(status) = engine.inspect_lease_status() {
         println!("Kapı Profili            : {}", cli.door);
-        println!("utun Arayüzü            : {} ({})", status.utun_interface, status.utun_local_ipv4);
+        println!(
+            "utun Arayüzü            : {} ({})",
+            status.utun_interface, status.utun_local_ipv4
+        );
         println!("Katı Split-Routing Ağı  : {}", status.split_cidr);
-        println!("Normal Trafik (1.1.1.1) : {:?} (DOKUNULMADI)", status.normal_traffic_interface);
+        println!(
+            "Normal Trafik (1.1.1.1) : {:?} (DOKUNULMADI)",
+            status.normal_traffic_interface
+        );
         println!(
             "Sistem Genel DNS        : {}",
             if status.primary_dns_untouched {

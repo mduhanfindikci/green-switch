@@ -15,7 +15,9 @@ use core_foundation::dictionary::{CFDictionary, CFMutableDictionary};
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::CFArrayRef;
-use core_foundation_sys::base::{Boolean, CFAllocatorRef, CFIndex, CFRelease, CFTypeRef, kCFAllocatorDefault};
+use core_foundation_sys::base::{
+    Boolean, CFAllocatorRef, CFIndex, CFRelease, CFTypeRef, kCFAllocatorDefault,
+};
 use core_foundation_sys::runloop::CFRunLoopSourceRef;
 use core_foundation_sys::string::CFStringRef;
 use std::ffi::c_void;
@@ -306,9 +308,12 @@ pub fn force_remove_green_switch_sc_keys() -> Result<bool, NetGuardError> {
 
     let dns_k = CFString::new(&sc_dns_key());
     let ipv4_k = CFString::new(&sc_ipv4_key());
-    let legacy_dns_k = CFString::new(&format!("State:/Network/Service/{LEGACY_SC_SERVICE_ID}/DNS"));
-    let legacy_ipv4_k =
-        CFString::new(&format!("State:/Network/Service/{LEGACY_SC_SERVICE_ID}/IPv4"));
+    let legacy_dns_k = CFString::new(&format!(
+        "State:/Network/Service/{LEGACY_SC_SERVICE_ID}/DNS"
+    ));
+    let legacy_ipv4_k = CFString::new(&format!(
+        "State:/Network/Service/{LEGACY_SC_SERVICE_ID}/IPv4"
+    ));
     // SAFETY: Geçerli `store` ile yalnızca kendi servis anahtarlarımız silinir ve oturum serbest bırakılır.
     let removed = unsafe {
         let r1 = SCDynamicStoreRemoveValue(store, dns_k.as_concrete_TypeRef()) != 0;

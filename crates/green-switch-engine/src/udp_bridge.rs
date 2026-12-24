@@ -204,7 +204,12 @@ impl UdpNatBridge {
 
         if let Some(flow) = self.flows.get_mut(&key) {
             flow.last_active = Instant::now();
-            if flow.socket.send_to(&parsed.payload, flow.real_dst).await.is_ok() {
+            if flow
+                .socket
+                .send_to(&parsed.payload, flow.real_dst)
+                .await
+                .is_ok()
+            {
                 self.datagrams_relayed.fetch_add(1, Ordering::Relaxed);
                 self.bytes_uplink.fetch_add(
                     u64::try_from(parsed.payload.len()).unwrap_or(0),

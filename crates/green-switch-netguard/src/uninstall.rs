@@ -118,7 +118,10 @@ impl UninstallRoots {
     }
 
     /// Legacy `tr.yesilanahtar` paths from earlier prototype builds so zero residue is guaranteed.
-    pub fn legacy_paths_from_base(sys_root: &Path, user_home: &Path) -> Vec<(ArtifactKind, PathBuf, bool)> {
+    pub fn legacy_paths_from_base(
+        sys_root: &Path,
+        user_home: &Path,
+    ) -> Vec<(ArtifactKind, PathBuf, bool)> {
         vec![
             (
                 ArtifactKind::LaunchDaemonPlist,
@@ -164,16 +167,12 @@ impl UninstallRoots {
             ),
             (
                 ArtifactKind::UserCachesDir,
-                user_home
-                    .join("Library/Caches")
-                    .join(LEGACY_APP_IDENTIFIER),
+                user_home.join("Library/Caches").join(LEGACY_APP_IDENTIFIER),
                 false,
             ),
             (
                 ArtifactKind::UserWebKitDir,
-                user_home
-                    .join("Library/WebKit")
-                    .join(LEGACY_APP_IDENTIFIER),
+                user_home.join("Library/WebKit").join(LEGACY_APP_IDENTIFIER),
                 false,
             ),
             (
@@ -244,10 +243,18 @@ impl UninstallEngine {
     pub fn inspect(options: &UninstallOptions) -> UninstallPlan {
         let r = &options.paths;
         let mut artifacts = vec![
-            mk_artifact(ArtifactKind::LaunchDaemonPlist, &r.launch_daemon_plist, true),
+            mk_artifact(
+                ArtifactKind::LaunchDaemonPlist,
+                &r.launch_daemon_plist,
+                true,
+            ),
             mk_artifact(ArtifactKind::PrivilegedHelperBinary, &r.helper_binary, true),
             mk_artifact(ArtifactKind::RuntimeSocket, &r.helper_socket, true),
-            mk_artifact(ArtifactKind::SystemAppSupportDir, &r.system_app_support, true),
+            mk_artifact(
+                ArtifactKind::SystemAppSupportDir,
+                &r.system_app_support,
+                true,
+            ),
             mk_artifact(ArtifactKind::UserAppSupportDir, &r.user_app_support, false),
             mk_artifact(
                 ArtifactKind::UserPreferencesPlist,
@@ -261,11 +268,7 @@ impl UninstallEngine {
                 &r.user_http_storages,
                 false,
             ),
-            mk_artifact(
-                ArtifactKind::UserSavedStateDir,
-                &r.user_saved_state,
-                false,
-            ),
+            mk_artifact(ArtifactKind::UserSavedStateDir, &r.user_saved_state, false),
             mk_artifact(ArtifactKind::UserLogsDir, &r.user_logs, false),
         ];
 
@@ -285,7 +288,8 @@ impl UninstallEngine {
                 .and_then(Path::parent)
                 .and_then(Path::parent),
         ) {
-            for (kind, path, req_root) in UninstallRoots::legacy_paths_from_base(sys_root, user_home)
+            for (kind, path, req_root) in
+                UninstallRoots::legacy_paths_from_base(sys_root, user_home)
             {
                 if kind == ArtifactKind::ApplicationBundle && !options.include_app_bundle {
                     continue;
@@ -551,7 +555,9 @@ mod tests {
         assert!(!is_allowed_uninstall_path(Path::new(
             "/Library/Application Support/tr.yesilanahtar/../../etc/hosts"
         )));
-        assert!(!is_allowed_uninstall_path(Path::new("relative/tr.yesilanahtar")));
+        assert!(!is_allowed_uninstall_path(Path::new(
+            "relative/tr.yesilanahtar"
+        )));
 
         assert!(is_allowed_uninstall_path(Path::new(
             "/Library/LaunchDaemons/com.greenswitch.app.helper.plist"
@@ -678,7 +684,10 @@ mod tests {
             assert!(!roots.helper_binary.exists());
             assert!(!roots.app_bundle.exists());
             assert!(!roots.etc_resolver_dir.join("discord.com").exists());
-            assert!(user_resolver.exists(), "Kullanıcı resolver dosyası korunmalı");
+            assert!(
+                user_resolver.exists(),
+                "Kullanıcı resolver dosyası korunmalı"
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

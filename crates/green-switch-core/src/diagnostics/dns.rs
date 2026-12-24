@@ -70,7 +70,11 @@ pub fn build_native_tls_config() -> Result<ClientConfig, CoreError> {
     ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| CoreError::TlsRootStoreLoad(err.to_string()))
-        .map(|builder| builder.with_root_certificates(root_store).with_no_client_auth())
+        .map(|builder| {
+            builder
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        })
 }
 
 /// Sistemin mevcut DNS çözümleyicisi (`mDNSResponder` / `getaddrinfo`) ile IPv4 sorgular.
@@ -178,7 +182,8 @@ pub async fn query_doh_ipv4_direct(
     let mut last_error = String::from("Tüm DoH sağlayıcıları başarısız oldu");
 
     for endpoint in DOH_ENDPOINTS {
-        let res = query_single_doh_endpoint(domain, *endpoint, Arc::clone(&tls_config), max_wait).await;
+        let res =
+            query_single_doh_endpoint(domain, *endpoint, Arc::clone(&tls_config), max_wait).await;
         if res.ok && !res.ipv4_addresses.is_empty() {
             return (res, Some(endpoint.label.to_string()));
         }
@@ -327,7 +332,14 @@ pub async fn run_dns_layer(
                 query_plain_udp53_ipv4(&domain, max_wait),
                 query_doh_ipv4_direct(&domain, cfg, max_wait),
             );
-            (idx, domain, system_dns, plain_udp53, encrypted_doh, provider)
+            (
+                idx,
+                domain,
+                system_dns,
+                plain_udp53,
+                encrypted_doh,
+                provider,
+            )
         });
     }
 
@@ -382,8 +394,7 @@ pub async fn run_dns_layer(
         )
     });
 
-    let transparent_udp53_hijack_detected =
-        probes.iter().any(|p| p.transparent_udp53_hijack);
+    let transparent_udp53_hijack_detected = probes.iter().any(|p| p.transparent_udp53_hijack);
 
     let summary_tr = if doh_provider_used.is_none() {
         "Referans şifreli DNS (DoH) sunucularına ulaşılamadı; DNS karşılaştırması eksik kaldı."
@@ -441,7 +452,11 @@ fn classify_against_reference(
         return DnsClassification::BlockedOrTimeout;
     }
 
-    if candidate.ipv4_addresses.iter().any(|ip| is_non_public_ipv4(*ip)) {
+    if candidate
+        .ipv4_addresses
+        .iter()
+        .any(|ip| is_non_public_ipv4(*ip))
+    {
         return DnsClassification::PoisonedSinkhole;
     }
 
@@ -663,7 +678,8 @@ mod tests {
         let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
         assert_eq!(extract_http_body(plain).ok(), Some(b"abcd".to_vec()));
 
-        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n";
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n";
         assert_eq!(extract_http_body(chunked).ok(), Some(b"abcd".to_vec()));
     }
 }

@@ -92,9 +92,7 @@ pub async fn run_outbound_tcp_bridge(
                     }
                 }
                 Err(_) => {
-                    let _ = dl_tx
-                        .send(DownlinkEvent::Abort { handle: dl_handle })
-                        .await;
+                    let _ = dl_tx.send(DownlinkEvent::Abort { handle: dl_handle }).await;
                     break;
                 }
             }

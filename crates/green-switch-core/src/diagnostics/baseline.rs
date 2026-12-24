@@ -34,8 +34,9 @@ pub async fn run_baseline_check(timeout: Duration, log: &InMemoryRingLog) -> Bas
                 control_dns_rtt_ms: sys_dns.rtt_ms,
                 control_tls_ok: false,
                 control_tls_rtt_ms: None,
-                summary_tr: "Sistem güvenlik sertifikaları okunamadığı için kontrol testi tamamlanamadı."
-                    .to_string(),
+                summary_tr:
+                    "Sistem güvenlik sertifikaları okunamadığı için kontrol testi tamamlanamadı."
+                        .to_string(),
             };
         }
     };

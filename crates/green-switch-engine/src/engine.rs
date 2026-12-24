@@ -11,8 +11,8 @@ use green_switch_netguard::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -176,7 +176,9 @@ impl RunningEngine {
         });
 
         // 5. macOS önbelleğindeki eski zehirli (`195.175.254.2`) DNS kayıtlarını arka planda anında temizle
-        drop(tokio::task::spawn_blocking(flush_macos_dns_cache_best_effort));
+        drop(tokio::task::spawn_blocking(
+            flush_macos_dns_cache_best_effort,
+        ));
 
         let handle = EngineHandle {
             door_id: config.door.id,
@@ -230,11 +232,7 @@ impl RunningEngine {
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.power_task).await;
         self.power_task.abort();
 
-        let owned_lease = self
-            .lease
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        let owned_lease = self.lease.lock().ok().and_then(|mut guard| guard.take());
 
         let report = match owned_lease {
             Some(lease) => lease.release_and_verify()?,

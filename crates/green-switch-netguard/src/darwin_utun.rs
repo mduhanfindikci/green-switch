@@ -225,7 +225,9 @@ fn open_kernel_utun() -> Result<(OwnedFd, String), NetGuardError> {
     }
 
     let if_name = CStr::from_bytes_until_nul(&name_buf)
-        .map_err(|_| NetGuardError::UtunError("utun arayüz adı NUL-sonlandırmalı değil".to_string()))?
+        .map_err(|_| {
+            NetGuardError::UtunError("utun arayüz adı NUL-sonlandırmalı değil".to_string())
+        })?
         .to_str()
         .map_err(|_| NetGuardError::UtunError("utun arayüz adı geçerli UTF-8 değil".to_string()))?
         .to_string();
@@ -248,7 +250,9 @@ fn run_checked_cmd(program: &str, args: &[&str]) -> Result<String, NetGuardError
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.to_ascii_lowercase().contains("operation not permitted")
+        if stderr
+            .to_ascii_lowercase()
+            .contains("operation not permitted")
             || stderr.to_ascii_lowercase().contains("must be root")
         {
             Err(NetGuardError::PrivilegeRequired(format!(

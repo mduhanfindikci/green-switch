@@ -256,7 +256,10 @@ mod tests {
         assert!(bank_resp_bytes.is_some());
         if let Some(bytes) = bank_resp_bytes {
             let msg = Message::from_bytes(&bytes);
-            assert_eq!(msg.ok().map(|m| m.response_code()), Some(ResponseCode::Refused));
+            assert_eq!(
+                msg.ok().map(|m| m.response_code()),
+                Some(ResponseCode::Refused)
+            );
         }
 
         // 2. Discord AAAA -> NOERROR + 0 kayıt (NODATA)

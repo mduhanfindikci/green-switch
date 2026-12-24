@@ -267,10 +267,7 @@ mod tests {
 
     #[test]
     fn tampered_backup_fails_sha256_integrity_check() {
-        let dir = std::env::temp_dir().join(format!(
-            "gs_tamper_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("gs_tamper_test_{}", std::process::id()));
         let path = dir.join("baseline.json");
         let store = AtomicSnapshotStore::new(path.clone());
         let snap = sample_snapshot();

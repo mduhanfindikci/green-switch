@@ -93,7 +93,8 @@ pub async fn probe_tls_with_local_split(
     let res = timeout(max_wait, async {
         let tcp = TcpStream::connect(dest).await?;
         let _ = tcp.set_nodelay(true);
-        let splitter = ClientHelloSplitter::new(tcp, sni_host.to_string(), mode, SPLIT_INTER_CHUNK_DELAY);
+        let splitter =
+            ClientHelloSplitter::new(tcp, sni_host.to_string(), mode, SPLIT_INTER_CHUNK_DELAY);
         let connector = TlsConnector::from(tls_config);
         connector.connect(server_name, splitter).await
     })
@@ -685,8 +686,11 @@ mod tests {
     #[test]
     fn tcp_segment_split_preserves_exact_bytes_and_cuts_sni() {
         let raw = make_fake_client_hello("discord.com");
-        let chunks =
-            plan_client_hello_chunks(&raw, "discord.com", ClientHelloSplitMode::TcpSegmentSplitSni);
+        let chunks = plan_client_hello_chunks(
+            &raw,
+            "discord.com",
+            ClientHelloSplitMode::TcpSegmentSplitSni,
+        );
         assert_eq!(chunks.len(), 2);
 
         let mut reassembled = Vec::new();

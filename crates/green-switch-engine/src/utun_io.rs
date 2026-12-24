@@ -84,7 +84,11 @@ impl AsyncUtunIo {
 
     /// `utun` üzerinden bekleyen en fazla `max_packets` IPv4 paketini tek uyanışta toplu okur
     /// (yüksek bant genişliğinde kqueue/syscall ve `smoltcp` poll yükünü belirgin azaltır).
-    pub async fn read_ipv4_batch(&self, out: &mut Vec<Vec<u8>>, max_packets: usize) -> io::Result<()> {
+    pub async fn read_ipv4_batch(
+        &self,
+        out: &mut Vec<Vec<u8>>,
+        max_packets: usize,
+    ) -> io::Result<()> {
         let limit = max_packets.max(1);
         let mut raw = [0_u8; MAX_PACKET_SIZE];
 
