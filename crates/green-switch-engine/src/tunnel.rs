@@ -1,6 +1,8 @@
 use crate::dns_server::{LocalSplitDnsContext, handle_dns_wire_packet};
 use crate::fake_ip::FakeIpTable;
-use crate::tcp_outbound::{DownlinkEvent, OutboundTcpParams, run_outbound_tcp_bridge};
+use crate::tcp_outbound::{
+    DOWNLINK_BUDGET_BYTES, DownlinkEvent, OutboundTcpParams, run_outbound_tcp_bridge,
+};
 use crate::udp_bridge::{UdpNatBridge, build_ipv4_udp_packet, parse_ipv4_udp};
 use crate::utun_io::AsyncUtunIo;
 use green_switch_core::diagnostics::types::ClientHelloSplitMode;
@@ -16,7 +18,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 const UTUN_MTU: usize = 1500;
 /// 256 KiB TCP penceresi: 50 ms RTT'de akıcı Discord ekran paylaşımı ve hızlı CDN indirmesi (~40+ Mbps).
@@ -110,13 +112,109 @@ pub struct TcpFourTuple {
     dst_port: u16,
 }
 
+/// Tek bir geri basınçlı indirme parçası: izin yalnızca `smoltcp` baytları kabul ettiğinde bırakılır.
+struct DownlinkChunk {
+    data: Vec<u8>,
+    offset: usize,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+/// Bağlantı başına byte-bazlı geri basınçlı `pending_downlink` kuyruğu (B1).
+///
+/// - Toplam bekleyen veri `DOWNLINK_BUDGET_BYTES` (~1 MiB) semaforuyla sınırlıdır.
+/// - Kısmi `smoltcp` yazmalarında yalnızca kabul edilen `sent` bayt kadar izin
+///   `OwnedSemaphorePermit::split(sent)` ile serbest bırakılır; kalan izin korunur.
+/// - Bağlantı kapandığında (`Drop`) tüm parçalar ve izinler bırakılır, semafor kapatılır.
+struct DownlinkQueue {
+    chunks: VecDeque<DownlinkChunk>,
+    queued_bytes: usize,
+    budget: Arc<Semaphore>,
+}
+
+impl DownlinkQueue {
+    fn new(budget: Arc<Semaphore>) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            queued_bytes: 0,
+            budget,
+        }
+    }
+
+    fn push(&mut self, data: Vec<u8>, permit: OwnedSemaphorePermit) {
+        if data.is_empty() {
+            drop(permit);
+            return;
+        }
+        self.queued_bytes = self.queued_bytes.saturating_add(data.len());
+        self.chunks.push_back(DownlinkChunk {
+            data,
+            offset: 0,
+            permit: Some(permit),
+        });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Kuyruktaki baytları `try_send` (`smoltcp::socket::tcp::Socket::send_slice`) içine aktarır.
+    /// İzin YALNIZCA `try_send` baytları kabul ettiğinde iade edilir; kısmi yazmada kalan izin korunur.
+    fn drain_with<F>(&mut self, mut try_send: F)
+    where
+        F: FnMut(&[u8]) -> Result<usize, ()>,
+    {
+        while let Some(front) = self.chunks.front_mut() {
+            let remaining = &front.data[front.offset..];
+            if remaining.is_empty() {
+                self.chunks.pop_front();
+                continue;
+            }
+            match try_send(remaining) {
+                Ok(0) | Err(()) => break,
+                Ok(sent) => {
+                    let accepted = sent.min(remaining.len());
+                    self.queued_bytes = self.queued_bytes.saturating_sub(accepted);
+                    front.offset += accepted;
+                    if front.offset >= front.data.len() {
+                        // Tüm parça kabul edildi -> `pop_front` ile kalan permit drop olup serbest kalır.
+                        self.chunks.pop_front();
+                    } else if let Some(ref mut permit) = front.permit {
+                        // Kısmi yazma: YALNIZCA kabul edilen `accepted` baytın iznini serbest bırak,
+                        // geri kalan `remaining.len() - accepted` baytın iznini koru!
+                        let _released = permit.split(accepted);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DownlinkQueue {
+    fn drop(&mut self) {
+        self.chunks.clear();
+        self.queued_bytes = 0;
+        self.budget.close();
+    }
+}
+
 struct ActiveTcpBridge {
     tuple: TcpFourTuple,
     created_at: Instant,
     uplink_tx: Option<mpsc::Sender<Vec<u8>>>,
-    pending_downlink: VecDeque<u8>,
+    pending_downlink: DownlinkQueue,
     remote_eof: bool,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveTcpBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// `utun` <-> tünel içi Split-DNS (`198.18.0.2:53`) + `smoltcp` (TCP + RFC 8446 parçalama) + UDP NAT olay döngüsü.
@@ -321,6 +419,7 @@ fn maybe_prepare_tcp_listener(
 
     let handle = sockets.add(sock);
     let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(64);
+    let downlink_budget = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
 
     let params = OutboundTcpParams {
         handle,
@@ -330,6 +429,7 @@ fn maybe_prepare_tcp_listener(
         split_mode,
         bytes_uplink: Arc::clone(&counters.bytes_uplink),
         bytes_downlink: Arc::clone(&counters.bytes_downlink),
+        downlink_budget: Arc::clone(&downlink_budget),
     };
 
     let task = tokio::spawn(run_outbound_tcp_bridge(
@@ -353,7 +453,7 @@ fn maybe_prepare_tcp_listener(
             tuple,
             created_at: Instant::now(),
             uplink_tx: Some(uplink_tx),
-            pending_downlink: VecDeque::new(),
+            pending_downlink: DownlinkQueue::new(downlink_budget),
             remote_eof: false,
             task,
         },
@@ -403,10 +503,15 @@ fn apply_downlink_event(
     bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
 ) {
     match event {
-        DownlinkEvent::Data { handle, bytes } => {
+        DownlinkEvent::Data {
+            handle,
+            bytes,
+            permit,
+        } => {
             if let Some(bridge) = bridges.get_mut(&handle) {
-                bridge.pending_downlink.extend(bytes);
+                bridge.pending_downlink.push(bytes, permit);
             }
+            // Eğer bağlantı kapandıysa `permit` burada otomatik drop edilerek iade edilir.
         }
         DownlinkEvent::Eof { handle } => {
             if let Some(bridge) = bridges.get_mut(&handle) {
@@ -467,18 +572,14 @@ fn pump_tcp_bridges(
             bridge.uplink_tx = None;
         }
 
-        // 2. Downlink: dış TCP kuyruğu -> smoltcp TX
-        while sock.can_send() && !bridge.pending_downlink.is_empty() {
-            let (front, _) = bridge.pending_downlink.as_slices();
-            if front.is_empty() {
-                break;
-            }
-            match sock.send_slice(front) {
-                Ok(0) | Err(_) => break,
-                Ok(sent) => {
-                    bridge.pending_downlink.drain(..sent);
+        // 2. Downlink: dış TCP kuyruğu -> smoltcp TX (izin yalnızca kabul edilen bayt için iade edilir)
+        if sock.can_send() && !bridge.pending_downlink.is_empty() {
+            bridge.pending_downlink.drain_with(|slice| {
+                if !sock.can_send() {
+                    return Ok(0);
                 }
-            }
+                sock.send_slice(slice).map_err(|_| ())
+            });
         }
 
         if bridge.remote_eof && bridge.pending_downlink.is_empty() && sock.may_send() {
@@ -571,5 +672,106 @@ mod tests {
 
         pkt[33] = 0x12; // SYN + ACK
         assert_eq!(parse_ipv4_tcp_syn(&pkt).map(|(_, syn)| syn), Some(false));
+    }
+
+    #[tokio::test]
+    async fn b1_partial_write_preserves_remaining_permits_and_early_close_releases_all() {
+        let budget = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
+        let mut queue = DownlinkQueue::new(Arc::clone(&budget));
+
+        let p1 = Arc::clone(&budget).acquire_many_owned(16_384).await;
+        assert!(p1.is_ok());
+        if let Ok(permit) = p1 {
+            queue.push(vec![0xaa_u8; 16_384], permit);
+        }
+        assert_eq!(queue.queued_bytes(), 16_384);
+        assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES - 16_384);
+
+        // Kısmi yazma: smoltcp yalnızca 4096 bayt kabul edip sonra 0 döndürüyor
+        let mut calls = 0usize;
+        let mut accepted_buf = Vec::new();
+        queue.drain_with(|slice| {
+            calls += 1;
+            if calls == 1 {
+                let take = slice.len().min(4096);
+                accepted_buf.extend_from_slice(&slice[..take]);
+                Ok(take)
+            } else {
+                Ok(0)
+            }
+        });
+        assert_eq!(accepted_buf.len(), 4096);
+        assert_eq!(queue.queued_bytes(), 12_288);
+        assert_eq!(
+            budget.available_permits(),
+            DOWNLINK_BUDGET_BYTES - 12_288,
+            "only accepted bytes (4096) may be released; remaining 12288 must stay reserved"
+        );
+
+        // İkinci turda kalan 12288 bayt kabul edilince izinler %100 dönmeli
+        queue.drain_with(|slice| {
+            accepted_buf.extend_from_slice(slice);
+            Ok(slice.len())
+        });
+        assert_eq!(accepted_buf.len(), 16_384);
+        assert_eq!(queue.queued_bytes(), 0);
+        assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES);
+
+        // Erken kapanış: dolu kuyruk drop edildiğinde tüm izinler serbest kalmalı ve semafor kapanmalı
+        let p2 = Arc::clone(&budget).acquire_many_owned(65_536).await;
+        assert!(p2.is_ok());
+        if let Ok(permit) = p2 {
+            queue.push(vec![0xbb_u8; 65_536], permit);
+        }
+        assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES - 65_536);
+        drop(queue);
+        assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES);
+        assert!(
+            budget.is_closed(),
+            "closing connection must close budget semaphore to unblock waiting readers"
+        );
+    }
+
+    #[tokio::test]
+    async fn b1_multi_connection_and_sustained_cycles_stay_bounded_and_leak_free() {
+        const CONNS: usize = 16;
+        const CYCLES: usize = 32;
+        let mut peak_total_queued = 0usize;
+
+        for _cycle in 0..CYCLES {
+            let mut queues: Vec<(Arc<Semaphore>, DownlinkQueue)> = (0..CONNS)
+                .map(|_| {
+                    let b = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
+                    let q = DownlinkQueue::new(Arc::clone(&b));
+                    (b, q)
+                })
+                .collect();
+
+            // Her bağlantıya 64 KiB yükle (kısmi tüketimle 1 MiB sınırının altında kalır)
+            for (b, q) in &mut queues {
+                for _ in 0..4 {
+                    if let Ok(p) = Arc::clone(b).try_acquire_many_owned(16_384) {
+                        q.push(vec![0x11_u8; 16_384], p);
+                    }
+                }
+                assert!(q.queued_bytes() <= DOWNLINK_BUDGET_BYTES);
+            }
+
+            let total_now: usize = queues.iter().map(|(_, q)| q.queued_bytes()).sum();
+            peak_total_queued = peak_total_queued.max(total_now);
+            assert!(total_now <= CONNS * DOWNLINK_BUDGET_BYTES);
+
+            // Yarısını boşalt, yarısını erken kapat (drop)
+            for (idx, (b, mut q)) in queues.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    q.drain_with(|s| Ok(s.len()));
+                    assert_eq!(q.queued_bytes(), 0);
+                }
+                drop(q);
+                assert_eq!(b.available_permits(), DOWNLINK_BUDGET_BYTES);
+            }
+        }
+
+        assert_eq!(peak_total_queued, CONNS * 65_536);
     }
 }

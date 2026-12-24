@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::timeout;
 
 /// RFC 8446 azami TLS plaintext kayıt boyutu (5 bayt başlık + 16 KiB gövde).
@@ -17,12 +17,25 @@ const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_HELLO_GATHER_TIMEOUT: Duration = Duration::from_millis(600);
 const INTER_RECORD_DELAY: Duration = Duration::from_millis(8);
 
+/// Bağlantı başına azami `pending_downlink` bellek bütçesi (1 MiB — B1).
+pub const DOWNLINK_BUDGET_BYTES: usize = 1_048_576;
+
+/// Tek seferde dış TCP soketinden okunacak azami dilim (16 KiB).
+/// `DOWNLINK_READ_CHUNK_BYTES <= DOWNLINK_BUDGET_BYTES` değişmezi tek chunk'ın bütçeyi
+/// aşıp deadlock oluşturmasını derleme zamanında imkânsız kılar.
+pub const DOWNLINK_READ_CHUNK_BYTES: usize = 16_384;
+
+const _: () = assert!(DOWNLINK_READ_CHUNK_BYTES <= DOWNLINK_BUDGET_BYTES);
+
 /// Dış TCP görevinden `smoltcp` tünel döngüsüne dönen olaylar.
 #[derive(Debug)]
 pub enum DownlinkEvent {
     Data {
         handle: SocketHandle,
         bytes: Vec<u8>,
+        /// Byte-bazlı geri basınç izni: YALNIZCA `smoltcp` baytları kabul ettiğinde
+        /// (veya bağlantı kapandığında) serbest bırakılır.
+        permit: OwnedSemaphorePermit,
     },
     Eof {
         handle: SocketHandle,
@@ -42,13 +55,17 @@ pub struct OutboundTcpParams {
     pub split_mode: ClientHelloSplitMode,
     pub bytes_uplink: Arc<AtomicU64>,
     pub bytes_downlink: Arc<AtomicU64>,
+    /// Bağlantı başına byte-bazlı indirme bütçesi semaforu (`DOWNLINK_BUDGET_BYTES`).
+    pub downlink_budget: Arc<Semaphore>,
 }
 
-/// Sıfır-MITM dış TCP köprüsü:
+/// Sıfır-MITM dış TCP köprüsü (B1 yapısal eşzamanlılık + byte-bazlı geri basınç):
 /// 1. Gerçek Discord IP'sine (doğrudan `en0` üzerinden) bağlanır.
 /// 2. İstemciden gelen ilk TLS `ClientHello` kaydını (ML-KEM büyük kayıtları dahil) eksiksiz toplar.
-/// 3. Hiç şifre çözmeden yalnızca RFC 8446 2-bayt TLS kayıt parçalamasıyla gönderir.
-/// 4. Ardından tüm şifreli trafiği ham bayt olarak iki yönlü aktarır.
+/// 3. Hiç şifre çözmeden yalnızca RFC 8446 TLS kayıt parçalamasıyla gönderir.
+/// 4. Okuma ve yazma yönleri tek görev içinde `tokio::join!` ile yürütülür — detached
+///    alt görev yoktur; dış görev iptal edildiğinde (`abort`) her iki yön ve soket anında
+///    kapanır, tutulan semafor izinleri otomatik iade edilir.
 pub async fn run_outbound_tcp_bridge(
     params: OutboundTcpParams,
     mut uplink_rx: mpsc::Receiver<Vec<u8>>,
@@ -65,74 +82,128 @@ pub async fn run_outbound_tcp_bridge(
     let _ = stream.set_nodelay(true);
 
     let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (cancel_tx, mut read_cancel_rx) = watch::channel(false);
+    let mut write_cancel_rx = cancel_tx.subscribe();
 
-    // İndirme (Discord -> smoltcp -> macOS istemci) görevi
+    // İndirme (Discord -> byte-bazlı geri basınç -> smoltcp -> macOS istemci)
     let dl_handle = params.handle;
     let dl_tx = downlink_tx.clone();
     let dl_counter = Arc::clone(&params.bytes_downlink);
-    let read_task = tokio::spawn(async move {
-        let mut buf = vec![0_u8; 16_384];
+    let dl_budget = Arc::clone(&params.downlink_budget);
+    let read_cancel_tx = cancel_tx.clone();
+
+    let read_fut = async move {
+        let mut buf = vec![0_u8; DOWNLINK_READ_CHUNK_BYTES];
         loop {
-            match tcp_read.read(&mut buf).await {
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut read_cancel_rx) => break,
+                res = tcp_read.read(&mut buf) => res,
+            };
+
+            match read_res {
                 Ok(0) => {
                     let _ = dl_tx.send(DownlinkEvent::Eof { handle: dl_handle }).await;
                     break;
                 }
                 Ok(n) => {
+                    // `n <= DOWNLINK_READ_CHUNK_BYTES <= DOWNLINK_BUDGET_BYTES` garanti altındadır;
+                    // tek chunk bütçeyi aşıp deadlock oluşturamaz.
+                    let Ok(permits_needed) = u32::try_from(n) else {
+                        break;
+                    };
+                    let permit = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut read_cancel_rx) => break,
+                        p = Arc::clone(&dl_budget).acquire_many_owned(permits_needed) => match p {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        }
+                    };
+
                     dl_counter.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
-                    if dl_tx
-                        .send(DownlinkEvent::Data {
+                    let send_ok = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut read_cancel_rx) => false,
+                        res = dl_tx.send(DownlinkEvent::Data {
                             handle: dl_handle,
                             bytes: buf[..n].to_vec(),
-                        })
-                        .await
-                        .is_err()
-                    {
+                            permit,
+                        }) => res.is_ok(),
+                    };
+                    if !send_ok {
                         break;
                     }
                 }
                 Err(_) => {
                     let _ = dl_tx.send(DownlinkEvent::Abort { handle: dl_handle }).await;
+                    let _ = read_cancel_tx.send(true);
                     break;
                 }
             }
         }
-    });
+    };
 
     // Yükleme (macOS istemci -> smoltcp -> RFC 8446 ilk kayıt parçalama -> Discord)
-    let first_write_ok = send_initial_payload_with_tls_desync(
-        &mut uplink_rx,
-        &mut tcp_write,
-        &params.domain,
-        params.split_mode,
-        &params.bytes_uplink,
-    )
-    .await;
+    let write_fut = async move {
+        let first_write_ok = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut write_cancel_rx) => false,
+            ok = send_initial_payload_with_tls_desync(
+                &mut uplink_rx,
+                &mut tcp_write,
+                &params.domain,
+                params.split_mode,
+                &params.bytes_uplink,
+            ) => ok,
+        };
 
-    if first_write_ok {
-        while let Some(chunk) = uplink_rx.recv().await {
+        if !first_write_ok {
+            if !*write_cancel_rx.borrow() {
+                let _ = downlink_tx
+                    .send(DownlinkEvent::Abort {
+                        handle: params.handle,
+                    })
+                    .await;
+                let _ = cancel_tx.send(true);
+            }
+            return;
+        }
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut write_cancel_rx) => return,
+                chunk = uplink_rx.recv() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
             if tcp_write.write_all(&chunk).await.is_err() {
                 let _ = downlink_tx
                     .send(DownlinkEvent::Abort {
                         handle: params.handle,
                     })
                     .await;
-                break;
+                let _ = cancel_tx.send(true);
+                return;
             }
             params
                 .bytes_uplink
                 .fetch_add(u64::try_from(chunk.len()).unwrap_or(0), Ordering::Relaxed);
         }
-        let _ = tcp_write.shutdown().await;
-    } else {
-        let _ = downlink_tx
-            .send(DownlinkEvent::Abort {
-                handle: params.handle,
-            })
-            .await;
-    }
 
-    let _ = read_task.await;
+        // Normal istemci yarı-kapanışı (FIN): yalnızca yazma yarısını kapat, okuma sürsün.
+        let _ = tcp_write.shutdown().await;
+    };
+
+    tokio::join!(read_fut, write_fut);
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|&c| c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// İlk gelen istemci verisini inceler; TLS Handshake (`0x16`) ise tam kaydı toplayıp
@@ -212,6 +283,16 @@ async fn connect_first_reachable(real_ips: &[Ipv4Addr], port: u16) -> Option<Tcp
 mod tests {
     use super::*;
 
+    fn dummy_socket_handle() -> SocketHandle {
+        let mut set = smoltcp::socket::tcp::Socket::new(
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0; 1024]),
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0; 1024]),
+        );
+        set.set_nagle_enabled(false);
+        let mut sockets = smoltcp::iface::SocketSet::new(Vec::new());
+        sockets.add(set)
+    }
+
     #[tokio::test]
     async fn gathers_multi_segment_post_quantum_client_hello_before_rfc8446_splitting() {
         // 1700 baytlık sentetik Post-Quantum ML-KEM ClientHello (2 TCP segmentinde gelir)
@@ -229,7 +310,6 @@ mod tests {
         full_record.extend_from_slice(&payload);
 
         let (tx, mut rx) = mpsc::channel(4);
-        // 1460 + geri kalan 2 ayrı segment olarak gönder
         assert!(tx.send(full_record[..1460].to_vec()).await.is_ok());
         assert!(tx.send(full_record[1460..].to_vec()).await.is_ok());
         drop(tx);
@@ -246,12 +326,164 @@ mod tests {
         .await;
 
         assert!(ok);
-        // 2 geçerli RFC 8446 TLS kaydı: ilk kayıt 5 + 2 = 7 bayt, ikinci kayıt 5 + (payload.len() - 2)
         assert_eq!(sink.len(), full_record.len() + 5);
         assert_eq!(sink[0], 0x16);
         assert_eq!(u16::from_be_bytes([sink[3], sink[4]]), 2);
         assert_eq!(sink[7], 0x16);
         let second_len = usize::from(u16::from_be_bytes([sink[10], sink[11]]));
         assert_eq!(second_len, payload.len() - 2);
+    }
+
+    #[tokio::test]
+    async fn b1_regression_aborting_bridge_must_not_leak_read_task_or_socket() {
+        use tokio::net::TcpListener;
+
+        let listener_res = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener_res.is_ok(), "bind failed: {listener_res:?}");
+        let Ok(listener) = listener_res else { return };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+
+        let (abort_done_tx, abort_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = abort_done_rx.await;
+                let _ = s.write_all(b"leaked-after-abort").await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        });
+
+        let handle = dummy_socket_handle();
+        let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (downlink_tx, mut downlink_rx) = mpsc::channel::<DownlinkEvent>(8);
+        let bytes_downlink = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
+        let params = OutboundTcpParams {
+            handle,
+            domain: "discord.com".to_string(),
+            real_ips: vec![Ipv4Addr::LOCALHOST],
+            dst_port: addr.port(),
+            split_mode: ClientHelloSplitMode::TlsRecordFragmentTinyFirst,
+            bytes_uplink: Arc::new(AtomicU64::new(0)),
+            bytes_downlink: Arc::clone(&bytes_downlink),
+            downlink_budget: Arc::clone(&budget),
+        };
+
+        let bridge_task = tokio::spawn(run_outbound_tcp_bridge(params, uplink_rx, downlink_tx));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        bridge_task.abort();
+        let _ = bridge_task.await;
+        drop(uplink_tx);
+
+        let _ = abort_done_tx.send(());
+        let _ = server.await;
+
+        assert_eq!(
+            bytes_downlink.load(Ordering::SeqCst),
+            0,
+            "aborting outer bridge_task must cancel downlink reader immediately"
+        );
+        assert!(downlink_rx.try_recv().is_err());
+        assert_eq!(
+            budget.available_permits(),
+            DOWNLINK_BUDGET_BYTES,
+            "all semaphore permits must be returned after abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn b1_slow_consumer_bounds_in_flight_bytes_and_completes_large_download() {
+        use tokio::net::TcpListener;
+
+        let listener_res = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener_res.is_ok());
+        let Ok(listener) = listener_res else { return };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+
+        // 4 MiB büyük indirme: 1 MiB bütçeyi 4x aşar
+        const TOTAL_BYTES: usize = 4 * 1024 * 1024;
+        let server = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let block = vec![0x5a_u8; 65_536];
+                let mut sent = 0;
+                while sent < TOTAL_BYTES {
+                    let take = (TOTAL_BYTES - sent).min(block.len());
+                    if s.write_all(&block[..take]).await.is_err() {
+                        break;
+                    }
+                    sent += take;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let handle = dummy_socket_handle();
+        let (uplink_tx, uplink_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (downlink_tx, mut downlink_rx) = mpsc::channel::<DownlinkEvent>(512);
+        let budget = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
+        let params = OutboundTcpParams {
+            handle,
+            domain: "cdn.discordapp.com".to_string(),
+            real_ips: vec![Ipv4Addr::LOCALHOST],
+            dst_port: addr.port(),
+            split_mode: ClientHelloSplitMode::TlsRecordFragmentTinyFirst,
+            bytes_uplink: Arc::new(AtomicU64::new(0)),
+            bytes_downlink: Arc::new(AtomicU64::new(0)),
+            downlink_budget: Arc::clone(&budget),
+        };
+
+        let bridge = tokio::spawn(run_outbound_tcp_bridge(params, uplink_rx, downlink_tx));
+
+        // 1. Faz: Tüketici 60 ms boyunca hiçbir izni iade etmeden bekletiyor (yavaş tüketici).
+        let mut held = Vec::new();
+        let mut held_bytes = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(15), downlink_rx.recv()).await {
+                Ok(Some(DownlinkEvent::Data { bytes, permit, .. })) => {
+                    held_bytes += bytes.len();
+                    held.push((bytes, permit));
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            held_bytes <= DOWNLINK_BUDGET_BYTES,
+            "in-flight downlink bytes ({held_bytes}) exceeded 1 MiB budget ({DOWNLINK_BUDGET_BYTES})"
+        );
+        assert!(
+            held_bytes >= DOWNLINK_BUDGET_BYTES - DOWNLINK_READ_CHUNK_BYTES,
+            "producer should fill close to 1 MiB budget before backpressure pauses (got {held_bytes})"
+        );
+        // Tokio's fair FIFO semaphore reserves partial remaining permits for the next
+        // `acquire_many_owned(n)` waiter, so `available_permits() <= budget - held_bytes`.
+        assert!(budget.available_permits() <= DOWNLINK_BUDGET_BYTES - held_bytes);
+
+        // 2. Faz: Tüketici izinleri serbest bırakır (üretici hemen uyanıp yeni parça alabilir)
+        // ve 4 MiB'ın tamamını eksiksiz alır.
+        let mut total_received = held_bytes;
+        held.clear();
+
+        while let Ok(Some(ev)) = timeout(Duration::from_secs(5), downlink_rx.recv()).await {
+            match ev {
+                DownlinkEvent::Data { bytes, permit, .. } => {
+                    total_received += bytes.len();
+                    drop(permit);
+                }
+                DownlinkEvent::Eof { .. } => break,
+                DownlinkEvent::Abort { .. } => break,
+            }
+        }
+
+        drop(uplink_tx);
+        let _ = timeout(Duration::from_secs(2), bridge).await;
+        let _ = timeout(Duration::from_secs(2), server).await;
+
+        assert_eq!(total_received, TOTAL_BYTES);
+        assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES);
     }
 }
