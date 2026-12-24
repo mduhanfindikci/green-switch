@@ -133,6 +133,12 @@ pub fn validate_source_helper_binary(path: &Path) -> Result<ValidatedSourceHelpe
     {
         return Err(format!("invalid source helper path: {}", path.display()));
     }
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| "source helper path is not valid UTF-8".to_string())?;
+    if path_str.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err("source helper path contains forbidden control characters".to_string());
+    }
 
     if let Some(parent) = path.parent() {
         let parent_meta = fs::symlink_metadata(parent).map_err(|e| {
@@ -462,6 +468,12 @@ pub fn build_atomic_install_script(
     let src_s = source_bin
         .to_str()
         .ok_or_else(|| "source_bin is not valid UTF-8".to_string())?;
+    if [dir_s, dest_s, src_s]
+        .iter()
+        .any(|s| s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r'))
+    {
+        return Err("install path contains forbidden control characters".to_string());
+    }
 
     let dir_q = shell_single_quote(dir_s);
     let dest_q = shell_single_quote(dest_s);
@@ -611,7 +623,11 @@ fn shell_single_quote(input: &str) -> String {
 }
 
 fn escape_applescript_string(input: &str) -> String {
-    input.replace('\\', "\\\\").replace('"', "\\\"")
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 #[cfg(test)]
@@ -908,5 +924,29 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_newline_and_control_chars_in_paths_and_escapes_applescript_newlines() {
+        let evil_path = Path::new("/tmp/foo\nbar/green-switch-helper");
+        assert!(
+            validate_source_helper_binary(evil_path).is_err(),
+            "newline in source helper path must be rejected"
+        );
+        let sha = "a".repeat(64);
+        assert!(
+            build_atomic_install_script(
+                Path::new("/Library/PrivilegedHelperTools"),
+                Path::new("/Library/PrivilegedHelperTools/com.greenswitch.app.helper"),
+                evil_path,
+                &sha,
+                false,
+            )
+            .is_err(),
+            "newline in install script path must be rejected"
+        );
+        let escaped = escape_applescript_string("line1\nline2\r\"q\"\\");
+        assert_eq!(escaped, "line1\\nline2\\r\\\"q\\\"\\\\");
+        assert!(!escaped.contains('\n') && !escaped.contains('\r'));
     }
 }

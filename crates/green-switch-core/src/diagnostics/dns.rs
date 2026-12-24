@@ -126,8 +126,8 @@ pub async fn query_system_dns_ipv4(domain: &str, max_wait: Duration) -> SingleDn
 /// DoH yanıtından sapar.
 pub async fn query_plain_udp53_ipv4(domain: &str, max_wait: Duration) -> SingleDnsQueryResult {
     let label = "Düz UDP/53 (1.1.1.1:53)".to_string();
-    let wire = match build_dns_a_query_wire(domain) {
-        Ok(bytes) => bytes,
+    let (query_id, wire) = match build_dns_a_query_wire(domain) {
+        Ok(pair) => pair,
         Err(err) => {
             return SingleDnsQueryResult {
                 resolver_label: label,
@@ -144,16 +144,19 @@ pub async fn query_plain_udp53_ipv4(domain: &str, max_wait: Duration) -> SingleD
     let result = timeout(max_wait, async {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
         let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
-        socket.send_to(&wire, dest).await?;
+        socket.connect(dest).await?;
+        socket.send(&wire).await?;
         let mut buf = vec![0_u8; 4096];
-        let (n, _from) = socket.recv_from(&mut buf).await?;
+        let n = socket.recv(&mut buf).await?;
         buf.truncate(n);
         Ok::<Vec<u8>, std::io::Error>(buf)
     })
     .await;
 
     match result {
-        Ok(Ok(resp_bytes)) => parse_dns_wire_into_result(label, &resp_bytes, elapsed_ms(started)),
+        Ok(Ok(resp_bytes)) => {
+            parse_dns_wire_into_result(label, &resp_bytes, Some(query_id), elapsed_ms(started))
+        }
         Ok(Err(err)) => SingleDnsQueryResult {
             resolver_label: label,
             ok: false,
@@ -212,8 +215,8 @@ async fn query_single_doh_endpoint(
     max_wait: Duration,
 ) -> SingleDnsQueryResult {
     let label = endpoint.label.to_string();
-    let wire = match build_dns_a_query_wire(domain) {
-        Ok(bytes) => bytes,
+    let (query_id, wire) = match build_dns_a_query_wire(domain) {
+        Ok(pair) => pair,
         Err(err) => {
             return SingleDnsQueryResult {
                 resolver_label: label,
@@ -278,7 +281,9 @@ async fn query_single_doh_endpoint(
 
     match io_res {
         Ok(Ok(http_bytes)) => match extract_http_body(&http_bytes) {
-            Ok(dns_body) => parse_dns_wire_into_result(label, &dns_body, elapsed_ms(started)),
+            Ok(dns_body) => {
+                parse_dns_wire_into_result(label, &dns_body, Some(query_id), elapsed_ms(started))
+            }
             Err(err) => SingleDnsQueryResult {
                 resolver_label: label,
                 ok: false,
@@ -489,7 +494,15 @@ pub const fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || a >= 224
 }
 
-fn build_dns_a_query_wire(domain: &str) -> Result<Vec<u8>, CoreError> {
+/// Yalnızca genel internete ait (kamusal) IPv4 adreslerini korur; localhost, LAN, link-local,
+/// CGNAT, multicast ve RFC 2544 (`198.18.0.0/15`) Fake-IP aralıklarını eler.
+pub fn filter_public_ipv4(ips: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    ips.into_iter()
+        .filter(|ip| !is_non_public_ipv4(*ip))
+        .collect()
+}
+
+fn build_dns_a_query_wire(domain: &str) -> Result<(u16, Vec<u8>), CoreError> {
     let fqdn = if domain.ends_with('.') {
         domain.to_string()
     } else {
@@ -511,18 +524,35 @@ fn build_dns_a_query_wire(domain: &str) -> Result<Vec<u8>, CoreError> {
         .set_recursion_desired(true)
         .add_query(Query::query(name, RecordType::A));
 
-    message
+    let wire = message
         .to_bytes()
-        .map_err(|err| CoreError::InvalidDomainName(err.to_string()))
+        .map_err(|err| CoreError::InvalidDomainName(err.to_string()))?;
+    Ok((query_id, wire))
 }
 
 fn parse_dns_wire_into_result(
     resolver_label: String,
     wire: &[u8],
+    expected_query_id: Option<u16>,
     rtt_ms: u64,
 ) -> SingleDnsQueryResult {
     match Message::from_bytes(wire) {
         Ok(msg) => {
+            if let Some(want_id) = expected_query_id
+                && msg.id() != want_id
+            {
+                return SingleDnsQueryResult {
+                    resolver_label,
+                    ok: false,
+                    ipv4_addresses: Vec::new(),
+                    rcode: None,
+                    rtt_ms: Some(rtt_ms),
+                    error: Some(format!(
+                        "DNS işlem kimliği (TXID) uyuşmadı: beklenen={want_id:#06x}, gelen={:#06x}",
+                        msg.id()
+                    )),
+                };
+            }
             let rcode = msg.response_code();
             let mut ipv4s = Vec::new();
             for answer in msg.answers() {
@@ -681,5 +711,51 @@ mod tests {
         let chunked =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n";
         assert_eq!(extract_http_body(chunked).ok(), Some(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn rejects_mismatched_dns_transaction_id() {
+        use hickory_proto::rr::Record;
+        use hickory_proto::rr::rdata::A;
+
+        let mut resp = Message::new();
+        let name = Name::from_ascii("discord.com.").unwrap_or_else(|_| Name::root());
+        resp.set_id(0x1234)
+            .set_message_type(MessageType::Response)
+            .set_response_code(hickory_proto::op::ResponseCode::NoError)
+            .add_answer(Record::from_rdata(
+                name,
+                60,
+                RData::A(A(Ipv4Addr::new(162, 159, 138, 232))),
+            ));
+        let wire = resp.to_bytes().unwrap_or_default();
+
+        let bad = parse_dns_wire_into_result("test".to_string(), &wire, Some(0x9999), 5);
+        assert!(
+            !bad.ok && bad.ipv4_addresses.is_empty(),
+            "mismatched DNS TXID must be rejected"
+        );
+        assert!(bad.error.is_some());
+
+        let good = parse_dns_wire_into_result("test".to_string(), &wire, Some(0x1234), 5);
+        assert!(good.ok);
+        assert_eq!(good.ipv4_addresses, vec![Ipv4Addr::new(162, 159, 138, 232)]);
+    }
+
+    #[test]
+    fn filter_public_ipv4_blocks_loopback_lan_link_local_and_fake_ip_range() {
+        let filtered = filter_public_ipv4(vec![
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 0, 5),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(198, 18, 0, 16),
+            Ipv4Addr::new(198, 19, 255, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(162, 159, 138, 232),
+        ]);
+        assert_eq!(filtered, vec![Ipv4Addr::new(162, 159, 138, 232)]);
     }
 }

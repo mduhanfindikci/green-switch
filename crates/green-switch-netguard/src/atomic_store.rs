@@ -1,13 +1,17 @@
 use crate::error::NetGuardError;
 use crate::snapshot::NetworkBaselineSnapshot;
 use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+
+/// Yedek zarfı okuma üst sınırı (1 MiB — bellek taşması koruması).
+const MAX_BACKUP_FILE_BYTES: u64 = 1_048_576;
 
 /// SHA-256 bütünlük doğrulamalı atomik yedek zarfı.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,21 +93,43 @@ impl AtomicSnapshotStore {
         let parent = self.backup_path.parent().ok_or_else(|| {
             NetGuardError::AtomicStore("Yedek dosyasının üst klasörü belirlenemedi".to_string())
         })?;
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(NetGuardError::UnsafeUninstallPath(format!(
+                "Yedek üst dizini symlink veya geçersiz: {}",
+                parent.display()
+            )));
+        }
         fs::create_dir_all(parent)?;
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(NetGuardError::UnsafeUninstallPath(format!(
+                "Yedek üst dizini symlink: {}",
+                parent.display()
+            )));
+        }
 
         let pid = std::process::id();
+        let nonce = random_hex_nonce();
         let file_name = self
             .backup_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("baseline.json");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}"));
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
         let write_result = (|| -> Result<(), NetGuardError> {
             let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            // `create_new(true)` (`O_CREAT | O_EXCL`) + `O_NOFOLLOW`: önceden yerleştirilmiş
+            // symlink veya yarışan geçici dosya üzerine asla yazmaz.
+            opts.write(true).create_new(true);
             #[cfg(unix)]
-            opts.mode(0o644);
+            {
+                opts.mode(0o644);
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
 
             let mut file = opts.open(&tmp_path)?;
             file.write_all(&encoded)?;
@@ -127,12 +153,48 @@ impl AtomicSnapshotStore {
         Ok(envelope)
     }
 
-    /// Kayıtlı yedeği okur ve SHA-256 bütünlüğünü doğrular.
+    /// Kayıtlı yedeği `O_NOFOLLOW` ve 1 MiB boyut sınırı ile okur ve SHA-256 bütünlüğünü doğrular.
     pub fn read_verified(&self) -> Result<Option<NetworkBaselineSnapshot>, NetGuardError> {
-        if !self.backup_path.exists() {
-            return Ok(None);
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+
+        let file = match opts.open(&self.backup_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(NetGuardError::UnsafeUninstallPath(format!(
+                    "Yedek dosyası symlink olamaz: {}",
+                    self.backup_path.display()
+                )));
+            }
+            Err(err) => return Err(NetGuardError::Io(err)),
+        };
+
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(NetGuardError::UnsafeUninstallPath(format!(
+                "Yedek normal dosya değil: {}",
+                self.backup_path.display()
+            )));
         }
-        let raw = fs::read(&self.backup_path)?;
+        if meta.len() > MAX_BACKUP_FILE_BYTES {
+            return Err(NetGuardError::AtomicStore(format!(
+                "Yedek dosyası azami boyutu ({MAX_BACKUP_FILE_BYTES} bayt) aşıyor"
+            )));
+        }
+
+        let mut raw = Vec::new();
+        let mut limited = file.take(MAX_BACKUP_FILE_BYTES + 1);
+        limited.read_to_end(&mut raw)?;
+        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_BACKUP_FILE_BYTES {
+            return Err(NetGuardError::AtomicStore(format!(
+                "Yedek dosyası azami boyutu ({MAX_BACKUP_FILE_BYTES} bayt) aşıyor"
+            )));
+        }
+
         let envelope: AtomicBackupEnvelope = serde_json::from_slice(&raw)
             .map_err(|err| NetGuardError::AtomicStore(format!("Yedek zarfı okunamadı: {err}")))?;
         let snapshot = envelope.verify_and_open()?;
@@ -183,6 +245,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
     for byte in hash.as_ref() {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn random_hex_nonce() -> String {
+    let rng = SystemRandom::new();
+    let mut bytes = [0_u8; 8];
+    if rng.fill(&mut bytes).is_err() {
+        let fallback = green_switch_core::random_u64();
+        bytes = fallback.to_ne_bytes();
+    }
+    let mut hex = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
     }
     hex
 }
@@ -321,5 +398,53 @@ mod tests {
         assert!(matches!(loaded, Err(NetGuardError::IntegrityMismatch(_))));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_store_rejects_symlink_backup_and_oversized_file() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("gs_atomic_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("store");
+        let outside = base.join("outside.json");
+        assert!(fs::create_dir_all(&dir).is_ok());
+        assert!(fs::write(&outside, b"{}").is_ok());
+
+        // 1. Symlink yedek dosyası `O_NOFOLLOW` ile reddedilmeli
+        let sym_backup = dir.join("baseline.json");
+        assert!(symlink(&outside, &sym_backup).is_ok());
+        let store = AtomicSnapshotStore::new(sym_backup.clone());
+        assert!(
+            matches!(
+                store.read_verified(),
+                Err(NetGuardError::UnsafeUninstallPath(_))
+            ),
+            "symlink backup must be rejected"
+        );
+        let _ = fs::remove_file(&sym_backup);
+
+        // 2. 1 MiB üstü dosya OOM oluşturmadan reddedilmeli
+        let huge = vec![b' '; (MAX_BACKUP_FILE_BYTES as usize) + 64];
+        assert!(fs::write(&sym_backup, &huge).is_ok());
+        assert!(
+            matches!(store.read_verified(), Err(NetGuardError::AtomicStore(_))),
+            "oversized backup must be rejected before JSON parsing"
+        );
+
+        // 3. Symlink üst dizine yazma reddedilmeli
+        let sym_dir = base.join("sym_dir");
+        assert!(symlink(&dir, &sym_dir).is_ok());
+        let sym_store = AtomicSnapshotStore::new(sym_dir.join("baseline.json"));
+        assert!(
+            matches!(
+                sym_store.write_atomic(&sample_snapshot()),
+                Err(NetGuardError::UnsafeUninstallPath(_))
+            ),
+            "symlink parent dir must be rejected on write_atomic"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

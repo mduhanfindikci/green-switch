@@ -238,7 +238,7 @@ pub async fn run_utun_tunnel(
     let mut device = UtunPhyDevice::new();
 
     let mut cfg = SmolConfig::new(HardwareAddress::Ip);
-    cfg.random_seed = 0x5945_5349_4C41_4E41; // deterministic-safe seed, real randomness per TCP/TLS
+    cfg.random_seed = green_switch_core::random_u64();
 
     let mut iface = Interface::new(cfg, &mut device, smol_now(started_at));
     iface.set_any_ip(true);

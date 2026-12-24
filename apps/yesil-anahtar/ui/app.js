@@ -171,7 +171,8 @@ function escapeHtml(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function applyStaticLabels() {
@@ -401,7 +402,7 @@ async function runConnectionTestView() {
       <div class="info-card">
         <h3>${escapeHtml(text.headline)}</h3>
         <p>${escapeHtml(text.details)}</p>
-        <p style="margin-top:4px;">${verdictBadge} · ${escapeHtml(t("durationLabel"))}: ${report.duration_ms} ms · ${escapeHtml(t("diskLabel"))}: ${report.disk_writes_performed} ${escapeHtml(t("bytesUnit"))}</p>
+        <p style="margin-top:4px;">${verdictBadge} · ${escapeHtml(t("durationLabel"))}: ${Number(report.duration_ms)} ms · ${escapeHtml(t("diskLabel"))}: ${Number(report.disk_writes_performed)} ${escapeHtml(t("bytesUnit"))}</p>
       </div>
       <div class="info-card">
         <h3>${escapeHtml(t("layersTitle"))}</h3>
@@ -491,7 +492,7 @@ async function openUninstallView() {
         <p>${escapeHtml(t("uninstallDesc"))}</p>
       </div>
       <div class="info-card">
-        <h3>${escapeHtml(t("checkedPaths"))} (${plan.existing_count} ${escapeHtml(t("existingUnit"))})</h3>
+        <h3>${escapeHtml(t("checkedPaths"))} (${Number(plan.existing_count)} ${escapeHtml(t("existingUnit"))})</h3>
         <ul class="clean-list">${rows}</ul>
       </div>
       <div class="info-card">
@@ -526,7 +527,7 @@ async function openUninstallView() {
           <div class="info-card">
             <h3><span class="${okClass}">${escapeHtml(report.proof.clean ? t("uninstallDone") : t("uninstallPartial"))}</span></h3>
             <p>${escapeHtml(proofSummary)}</p>
-            <p style="margin-top:4px;">${escapeHtml(t("removedCount"))}: <strong>${report.removed_paths.length}</strong></p>
+            <p style="margin-top:4px;">${escapeHtml(t("removedCount"))}: <strong>${Number(report.removed_paths.length)}</strong></p>
             <p style="margin-top:4px;">${escapeHtml(t("postExitNote"))}</p>
           </div>
           <div class="info-card">

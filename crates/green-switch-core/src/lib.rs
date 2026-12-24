@@ -22,3 +22,17 @@ pub use memory_log::{InMemoryRingLog, LogEntry, LogLevel};
 pub use profile::{
     DoorProfile, SecurityInvariants, UserDoorPreference, UserPreferences, builtin_doors, find_door,
 };
+
+/// İşletim sistemi CSPRNG'sinden (`getrandom`) kriptografik 64-bit rastgele sayı üretir.
+pub fn random_u64() -> u64 {
+    let mut bytes = [0_u8; 8];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        u64::from_ne_bytes(bytes)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        nanos ^ (u64::from(std::process::id()) << 32)
+    }
+}

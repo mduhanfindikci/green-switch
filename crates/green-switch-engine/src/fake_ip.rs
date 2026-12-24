@@ -106,8 +106,26 @@ impl FakeIpTable {
         }
     }
 
-    /// Bir alan adı için gerçek IP listesini kaydeder ve kararlı bir `198.18.x.y` Fake-IP atar.
+    /// Bir alan adı için gerçek (yalnızca kamusal) IP listesini kaydeder ve kararlı bir `198.18.x.y` Fake-IP atar.
+    ///
+    /// Güvenlik kuralı: Loopback (`127.0.0.0/8`), LAN (`10/8`, `172.16/12`, `192.168/16`),
+    /// link-local (`169.254/16`) ve Fake-IP (`198.18.0.0/15` — kendi kendine yönlendirme döngüsü)
+    /// adresleri kesinlikle elenir; geriye kamusal IP kalmazsa `None` döner.
     pub fn assign_or_update(&self, domain: &str, real_ips: Vec<Ipv4Addr>) -> Option<FakeIpEntry> {
+        let public_ips = green_switch_core::diagnostics::dns::filter_public_ipv4(real_ips);
+        self.assign_or_update_inner(domain, public_ips)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assign_test_unfiltered(
+        &self,
+        domain: &str,
+        real_ips: Vec<Ipv4Addr>,
+    ) -> Option<FakeIpEntry> {
+        self.assign_or_update_inner(domain, real_ips)
+    }
+
+    fn assign_or_update_inner(&self, domain: &str, real_ips: Vec<Ipv4Addr>) -> Option<FakeIpEntry> {
         if real_ips.is_empty() {
             return None;
         }
@@ -255,5 +273,42 @@ mod tests {
             Some("discord.com")
         );
         assert_eq!(reverse.map(|e| e.real_ips), Some(vec![ip1, ip2]));
+    }
+
+    #[test]
+    fn rejects_non_public_lan_loopback_and_self_loop_fake_ips() {
+        let table = FakeIpTable::default();
+
+        // Loopback, LAN, cloud metadata (169.254.169.254) ve RFC 2544 kendi kendine döngü IP'leri reddedilmeli
+        for bad in [
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(198, 18, 0, 16),
+            Ipv4Addr::new(198, 19, 1, 1),
+        ] {
+            assert!(
+                table
+                    .assign_or_update("evil.discord.media", vec![bad])
+                    .is_none(),
+                "non-public IP {bad} must NEVER be accepted into FakeIpTable"
+            );
+        }
+        assert!(table.is_empty());
+
+        // Karışık listede yalnızca kamusal IP korunmalı
+        let mixed = table.assign_or_update(
+            "discord.com",
+            vec![
+                Ipv4Addr::new(127, 0, 0, 1),
+                Ipv4Addr::new(198, 18, 0, 16),
+                Ipv4Addr::new(162, 159, 138, 232),
+            ],
+        );
+        assert_eq!(
+            mixed.map(|e| e.real_ips),
+            Some(vec![Ipv4Addr::new(162, 159, 138, 232)])
+        );
     }
 }

@@ -170,8 +170,8 @@ struct UdpFlowKey {
 #[derive(Debug)]
 struct UdpFlowEntry {
     socket: Arc<UdpSocket>,
-    real_dst: SocketAddr,
-    last_active: Instant,
+    /// Köprü başlangıcından beri son etkinlik saniyesi (hem uplink hem downlink günceller).
+    last_active_secs: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -181,9 +181,14 @@ impl Drop for UdpFlowEntry {
     }
 }
 
-/// `utun` üzerinden Fake-IP'ye gelen UDP paketleri için bellek içi NAT köprüsü.
+/// `utun` üzerinden Fake-IP'ye gelen UDP paketleri için bellek içi bağlı (connected) NAT köprüsü.
+///
+/// Güvenlik & gecikme avantajı: Her NAT soketi `connect(real_dst)` ile hedef sunucuya bağlanır;
+/// böylece macOS çekirdeği yetkisiz/sahte (spoofed) kaynak IP:port paketlerini daha kullanıcı
+/// alanına çıkmadan düşürür ve rota önbelleğini (PCB) koruyarak ses gecikmesini azaltır.
 #[derive(Debug)]
 pub struct UdpNatBridge {
+    started_at: Instant,
     flows: HashMap<UdpFlowKey, UdpFlowEntry>,
     fake_ip_table: Arc<FakeIpTable>,
     utun_tx: mpsc::Sender<Vec<u8>>,
@@ -201,6 +206,7 @@ impl UdpNatBridge {
         bytes_downlink: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            started_at: Instant::now(),
             flows: HashMap::new(),
             fake_ip_table,
             utun_tx,
@@ -208,6 +214,10 @@ impl UdpNatBridge {
             bytes_uplink,
             bytes_downlink,
         }
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
     }
 
     /// `utun`'dan gelen tek bir IPv4 UDP paketini sıfır-kopya ayrıştırarak gerçek hedefe iletir.
@@ -233,15 +243,22 @@ impl UdpNatBridge {
             fake_dst_ip: parsed.dst_ip,
             dst_port: parsed.dst_port,
         };
+        let now_secs = self.elapsed_secs();
 
         if let Some(flow) = self.flows.get_mut(&key) {
-            flow.last_active = Instant::now();
-            if flow
-                .socket
-                .send_to(parsed.payload, flow.real_dst)
-                .await
-                .is_ok()
-            {
+            flow.last_active_secs.store(now_secs, Ordering::Relaxed);
+            // Bağlı (connected) UDP soketinde hızlı non-blocking `try_send`; yalnızca Tokio
+            // kqueue yazılabilirlik biti yeniden kurulacaksa en fazla 1 ms'lik `send` ile toparla.
+            let sent_ok = match flow.socket.try_send(parsed.payload) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::timeout(Duration::from_millis(1), flow.socket.send(parsed.payload))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                }
+                Err(_) => false,
+            };
+            if sent_ok {
                 self.datagrams_relayed.fetch_add(1, Ordering::Relaxed);
                 self.bytes_uplink.fetch_add(
                     u64::try_from(parsed.payload.len()).unwrap_or(0),
@@ -266,13 +283,21 @@ impl UdpNatBridge {
             }
         }
 
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        let bind_addr = if real_ip.is_loopback() {
+            "127.0.0.1:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(sock) = UdpSocket::bind(bind_addr).await else {
             return;
         };
-        let socket = Arc::new(sock);
         let real_dst = SocketAddr::new(IpAddr::V4(real_ip), parsed.dst_port);
+        if sock.connect(real_dst).await.is_err() {
+            return;
+        }
+        let socket = Arc::new(sock);
 
-        if socket.send_to(parsed.payload, real_dst).await.is_err() {
+        if socket.send(parsed.payload).await.is_err() {
             return;
         }
         self.datagrams_relayed.fetch_add(1, Ordering::Relaxed);
@@ -285,10 +310,14 @@ impl UdpNatBridge {
         let tx_utun = self.utun_tx.clone();
         let dl_counter = Arc::clone(&self.bytes_downlink);
         let dgram_counter = Arc::clone(&self.datagrams_relayed);
+        let last_active = Arc::new(AtomicU64::new(now_secs));
+        let rx_last_active = Arc::clone(&last_active);
+        let bridge_start = self.started_at;
 
         let task = tokio::spawn(async move {
-            let mut buf = vec![0_u8; 2048];
-            while let Ok((n, _from)) = rx_sock.recv_from(&mut buf).await {
+            let mut buf = [0_u8; 2048];
+            while let Ok(n) = rx_sock.recv(&mut buf).await {
+                rx_last_active.store(bridge_start.elapsed().as_secs(), Ordering::Relaxed);
                 if let Some(reply_pkt) = build_ipv4_udp_packet(
                     key.fake_dst_ip,
                     key.dst_port,
@@ -298,7 +327,9 @@ impl UdpNatBridge {
                 ) {
                     dl_counter.fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
                     dgram_counter.fetch_add(1, Ordering::Relaxed);
-                    if tx_utun.send(reply_pkt).await.is_err() {
+                    // Gerçek zamanlı ses/ekran paylaşımı paketlerinde bufferbloat önlemek için
+                    // kuyruk doluysa bayat paketi bekletmek yerine bırak; alıcı kapandıysa çık.
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx_utun.try_send(reply_pkt) {
                         break;
                     }
                 }
@@ -309,16 +340,18 @@ impl UdpNatBridge {
             key,
             UdpFlowEntry {
                 socket,
-                real_dst,
-                last_active: Instant::now(),
+                last_active_secs: last_active,
                 task,
             },
         );
     }
 
     pub fn reap_idle_flows(&mut self) {
+        let now_secs = self.elapsed_secs();
+        let timeout_secs = UDP_NAT_IDLE_TIMEOUT.as_secs();
         self.flows.retain(|_, flow| {
-            let keep = flow.last_active.elapsed() < UDP_NAT_IDLE_TIMEOUT;
+            let last = flow.last_active_secs.load(Ordering::Relaxed);
+            let keep = now_secs.saturating_sub(last) < timeout_secs;
             if !keep {
                 flow.task.abort();
             }
@@ -432,5 +465,87 @@ mod tests {
              udp_parse old(2x owned)={old_udp_dur:?} -> new(1x zero-copy)={new_udp_dur:?} | \
              utun_tx_frame old(heap Vec)={heap_frame_dur:?} -> new(stack [u8;2048])={stack_frame_dur:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn connected_udp_nat_relays_peer_and_drops_spoofed_unsolicited_sender() {
+        let Ok(legit_peer) = UdpSocket::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(legit_addr) = legit_peer.local_addr() else {
+            return;
+        };
+        let Ok(attacker) = UdpSocket::bind("127.0.0.1:0").await else {
+            return;
+        };
+
+        let table = Arc::new(FakeIpTable::default());
+        let entry = table.assign_test_unfiltered("voice.discord.media", vec![Ipv4Addr::LOCALHOST]);
+        assert!(entry.is_some());
+        let Some(entry) = entry else { return };
+
+        let (utun_tx, mut utun_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut bridge = UdpNatBridge::new(
+            table,
+            utun_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+
+        let uplink = build_ipv4_udp_packet(
+            Ipv4Addr::new(198, 18, 0, 1),
+            55000,
+            entry.fake_ip,
+            legit_addr.port(),
+            b"voice-hello",
+        );
+        assert!(uplink.is_some());
+        if let Some(pkt) = uplink {
+            bridge.handle_uplink_packet(&pkt).await;
+        }
+
+        // Gerçek hedef NAT soketinin adresini alır
+        let mut peer_buf = [0_u8; 64];
+        let recv_res =
+            tokio::time::timeout(Duration::from_secs(2), legit_peer.recv_from(&mut peer_buf)).await;
+        assert!(
+            matches!(recv_res, Ok(Ok((11, _)))),
+            "legit peer must receive uplink datagram: {recv_res:?}"
+        );
+        let Ok(Ok((_, nat_local_addr))) = recv_res else {
+            return;
+        };
+
+        // 1. Saldırgan farklı bir kaynak porttan NAT soketine sahte paket yollar -> çekirdek düşürmeli!
+        let _ = attacker.send_to(b"SPOOFED-PACKET", nat_local_addr).await;
+        let spoof_check = tokio::time::timeout(Duration::from_millis(80), utun_rx.recv()).await;
+        assert!(
+            spoof_check.is_err(),
+            "spoofed UDP packet from unauthorized source must NEVER be injected into utun"
+        );
+
+        // 2. Yalnızca gerçek hedef yanıt verdiğinde utun'a geçmeli
+        assert!(
+            legit_peer
+                .send_to(b"voice-ok", nat_local_addr)
+                .await
+                .is_ok()
+        );
+        let legit_reply = tokio::time::timeout(Duration::from_secs(2), utun_rx.recv()).await;
+        assert!(
+            matches!(legit_reply, Ok(Some(_))),
+            "legitimate peer reply must reach utun: {legit_reply:?}"
+        );
+        if let Ok(Some(pkt)) = legit_reply {
+            let parsed = parse_ipv4_udp(&pkt);
+            assert_eq!(
+                parsed.as_ref().map(|p| p.payload.as_slice()),
+                Some(&b"voice-ok"[..])
+            );
+            assert_eq!(parsed.map(|p| p.src_ip), Some(entry.fake_ip));
+        }
+
+        bridge.shutdown_all();
     }
 }

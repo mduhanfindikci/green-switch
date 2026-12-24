@@ -1,6 +1,6 @@
 use crate::error::EngineError;
 use crate::fake_ip::{FakeIpEntry, FakeIpLookup, FakeIpTable, normalize_domain};
-use green_switch_core::diagnostics::dns::query_doh_ipv4_direct;
+use green_switch_core::diagnostics::dns::{filter_public_ipv4, query_doh_ipv4_direct};
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
@@ -114,7 +114,12 @@ impl DohCoalescer {
                 let (res, _) =
                     query_doh_ipv4_direct(&key.normalized_domain, tls, DOH_QUERY_TIMEOUT).await;
                 if res.ok && !res.ipv4_addresses.is_empty() {
-                    Ok(res.ipv4_addresses)
+                    let public_ips = filter_public_ipv4(res.ipv4_addresses);
+                    if public_ips.is_empty() {
+                        Err("DoH returned only non-public/bogon IPv4 addresses".to_string())
+                    } else {
+                        Ok(public_ips)
+                    }
                 } else {
                     Err(res
                         .error
@@ -790,5 +795,36 @@ mod tests {
                 .maybe_spawn_background_refresh(key, Arc::clone(&table)),
             "background refreshes must be canceled/blocked after shutdown signal"
         );
+    }
+
+    #[tokio::test]
+    async fn doh_returning_private_or_loopback_ip_fails_closed_with_servfail() {
+        let table = Arc::new(FakeIpTable::default());
+        let (_tx, rx) = watch::channel(false);
+        let poisoned_upstream: UpstreamDohFn = Arc::new(|_| {
+            Box::pin(async {
+                Ok(vec![
+                    Ipv4Addr::new(127, 0, 0, 1),
+                    Ipv4Addr::new(192, 168, 1, 1),
+                    Ipv4Addr::new(198, 18, 0, 16),
+                ])
+            })
+        });
+        let ctx = mock_ctx(Arc::clone(&table), poisoned_upstream, rx);
+
+        let q = make_query("discord.com", RecordType::A);
+        let resp = handle_dns_wire_packet(&q, &ctx).await;
+        assert!(resp.is_some());
+        if let Some(bytes) = resp
+            && let Ok(msg) = Message::from_bytes(&bytes)
+        {
+            assert_eq!(
+                msg.response_code(),
+                ResponseCode::ServFail,
+                "non-public/self-loop upstream IPs must fail closed with SERVFAIL"
+            );
+            assert!(msg.answers().is_empty());
+        }
+        assert!(table.is_empty());
     }
 }
