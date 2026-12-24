@@ -21,9 +21,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 const UTUN_MTU: usize = 1500;
-/// 256 KiB TCP penceresi: 50 ms RTT'de akıcı Discord ekran paylaşımı ve hızlı CDN indirmesi (~40+ Mbps).
-const TCP_SOCKET_BUFFER_SIZE: usize = 262_144;
-const MAX_CONCURRENT_TCP_CONNS: usize = 512;
+/// `smoltcp::socket::tcp::SocketBuffer` RX (uplink: istemci -> Discord) tamponu: 64 KiB (B3).
+pub const TCP_RX_BUFFER_SIZE: usize = 65_536;
+/// `smoltcp::socket::tcp::SocketBuffer` TX (downlink: Discord -> istemci) tamponu: 256 KiB (B3).
+/// 50 ms RTT'de ~42 Mbps tek-akış BDP sağlayarak ekran paylaşımı ve CDN indirmesini akıcı tutar.
+pub const TCP_TX_BUFFER_SIZE: usize = 262_144;
+/// Eşzamanlı TCP bağlantı üst sınırı (B3):
+/// 256 bağlantıda sabit `smoltcp` tampon tavanı 256 × 320 KiB = 80 MiB (önceki 512 × 512 KiB = 256 MiB'dan %68.75 düşüş),
+/// `pending_downlink` (1 MiB/bağlantı) dahil mutlak teorik tavan 336 MiB'dır.
+pub const MAX_CONCURRENT_TCP_CONNS: usize = 256;
 const UTUN_RX_BATCH_SIZE: usize = 32;
 /// Yarı açık (Listen/SynReceived) kalan soketler için temizleme süresi.
 const HALF_OPEN_TCP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -403,8 +409,8 @@ fn maybe_prepare_tcp_listener(
         return;
     };
 
-    let rx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_SOCKET_BUFFER_SIZE]);
-    let tx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_SOCKET_BUFFER_SIZE]);
+    let rx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_RX_BUFFER_SIZE]);
+    let tx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_TX_BUFFER_SIZE]);
     let mut sock = TcpSocket::new(rx_buf, tx_buf);
     sock.set_nagle_enabled(false);
     sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
@@ -773,5 +779,61 @@ mod tests {
         }
 
         assert_eq!(peak_total_queued, CONNS * 65_536);
+    }
+
+    #[test]
+    fn b3_smoltcp_socket_buffers_are_64k_rx_256k_tx_and_combined_memory_is_bounded() {
+        // 64 eşzamanlı bağlantıda gerçek smoltcp SocketBuffer (RX 64 KiB / TX 256 KiB) +
+        // 1 MiB pending_downlink bütçesi bellek doğrulaması ve ölçümü.
+        const CONNS: usize = 64;
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut queues = Vec::with_capacity(CONNS);
+        let mut total_smoltcp_buf_bytes = 0usize;
+
+        for _ in 0..CONNS {
+            let sock = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0_u8; TCP_RX_BUFFER_SIZE]),
+                TcpSocketBuffer::new(vec![0_u8; TCP_TX_BUFFER_SIZE]),
+            );
+            assert_eq!(sock.recv_capacity(), 65_536);
+            assert_eq!(sock.send_capacity(), 262_144);
+            total_smoltcp_buf_bytes += sock.recv_capacity() + sock.send_capacity();
+            let _handle = sockets.add(sock);
+
+            let budget = Arc::new(Semaphore::new(DOWNLINK_BUDGET_BYTES));
+            let mut q = DownlinkQueue::new(Arc::clone(&budget));
+            // Her bağlantıya 256 KiB bekleyen veri yükle (gerçekçi yoğun indirme yükü)
+            for _ in 0..16 {
+                if let Ok(p) = Arc::clone(&budget).try_acquire_many_owned(16_384) {
+                    q.push(vec![0_u8; 16_384], p);
+                }
+            }
+            queues.push(q);
+        }
+
+        let total_downlink_bytes: usize = queues.iter().map(DownlinkQueue::queued_bytes).sum();
+        assert_eq!(total_smoltcp_buf_bytes, CONNS * (65_536 + 262_144));
+        assert_eq!(total_downlink_bytes, CONNS * 262_144);
+
+        // Maksimum bağlantı sayısında (256) sabit smoltcp bellek tavanı <= 80 MiB olmalı
+        let max_fixed_smoltcp_bytes =
+            MAX_CONCURRENT_TCP_CONNS * (TCP_RX_BUFFER_SIZE + TCP_TX_BUFFER_SIZE);
+        assert_eq!(max_fixed_smoltcp_bytes, 80 * 1024 * 1024);
+
+        let max_worst_case_combined_bytes =
+            max_fixed_smoltcp_bytes + MAX_CONCURRENT_TCP_CONNS * DOWNLINK_BUDGET_BYTES;
+        assert_eq!(max_worst_case_combined_bytes, 336 * 1024 * 1024);
+
+        eprintln!(
+            "[B3 measurement] conns={CONNS} smoltcp_buf={} KiB (vs old {} KiB, -37.5%), \
+             pending_downlink={} KiB, total={} KiB | cap={MAX_CONCURRENT_TCP_CONNS} \
+             fixed_cap={} MiB, worst_case_cap={} MiB",
+            total_smoltcp_buf_bytes / 1024,
+            (CONNS * 524_288) / 1024,
+            total_downlink_bytes / 1024,
+            (total_smoltcp_buf_bytes + total_downlink_bytes) / 1024,
+            max_fixed_smoltcp_bytes / (1024 * 1024),
+            max_worst_case_combined_bytes / (1024 * 1024),
+        );
     }
 }
