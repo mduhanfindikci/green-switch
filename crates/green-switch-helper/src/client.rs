@@ -53,12 +53,17 @@ impl HelperClient {
         &self.socket_path
     }
 
-    /// Yardımcı servisin o an yanıt verip vermediğini hızlı (800 ms) kontrol eder.
+    /// Yardımcı servisin o an yanıt verip vermediğini hızlı (500 ms) kontrol eder.
     pub async fn ping(&self) -> bool {
-        matches!(
-            timeout(PING_TIMEOUT, self.send_inner(&HelperRequest::Ping)).await,
-            Ok(Ok(HelperResponse::Pong { .. }))
-        )
+        self.ping_version().await.is_some()
+    }
+
+    /// Yardımcı servise `Ping` gönderir ve çalışan yardımcının sürüm dizesini döndürür.
+    pub async fn ping_version(&self) -> Option<String> {
+        match timeout(PING_TIMEOUT, self.send_inner(&HelperRequest::Ping)).await {
+            Ok(Ok(HelperResponse::Pong { helper_version, .. })) => Some(helper_version),
+            _ => None,
+        }
     }
 
     /// Tek bir tipli istek gönderip yanıtını okur.

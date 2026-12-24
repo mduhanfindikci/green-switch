@@ -296,6 +296,7 @@ mod tests {
                         HelperResponse::Pong {
                             helper_pid: std::process::id(),
                             active_door_id: None,
+                            helper_version: env!("CARGO_PKG_VERSION").to_string(),
                         },
                         false,
                     ),

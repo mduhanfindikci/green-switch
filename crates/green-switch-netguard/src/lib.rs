@@ -20,7 +20,7 @@ pub mod darwin_scstore;
 #[cfg(target_os = "macos")]
 pub mod darwin_utun;
 
-pub use atomic_store::{AtomicBackupEnvelope, AtomicSnapshotStore};
+pub use atomic_store::{AtomicBackupEnvelope, AtomicSnapshotStore, sha256_file_nofollow};
 pub use error::NetGuardError;
 pub use lease::{EphemeralNetworkLease, LeaseConfig, LeaseStatus, RestoreReport};
 pub use snapshot::{NetworkBaselineSnapshot, capture_network_baseline};

@@ -54,6 +54,8 @@ pub enum HelperResponse {
     Pong {
         helper_pid: u32,
         active_door_id: Option<String>,
+        #[serde(default)]
+        helper_version: String,
     },
     Status {
         active_door_id: Option<String>,
@@ -104,6 +106,7 @@ mod tests {
         let resp = HelperResponse::Pong {
             helper_pid: 1234,
             active_door_id: Some("discord".to_string()),
+            helper_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         let enc_resp = serde_json::to_string(&resp);
         assert!(enc_resp.is_ok());

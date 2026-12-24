@@ -116,6 +116,7 @@ async fn process_request(
             HelperResponse::Pong {
                 helper_pid: std::process::id(),
                 active_door_id: state.active_door_id.clone(),
+                helper_version: env!("CARGO_PKG_VERSION").to_string(),
             },
             false,
         ),

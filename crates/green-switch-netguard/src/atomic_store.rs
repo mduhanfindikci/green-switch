@@ -187,6 +187,43 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+/// Dosyayı symlink izlemeden (`O_NOFOLLOW`) açar, normal dosya olduğunu açık tanımlayıcı
+/// (`metadata`) üzerinden doğrular ve akış halinde SHA-256 hex özetini döndürür.
+pub fn sha256_file_nofollow(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let hash = ctx.finish();
+    let mut hex = String::with_capacity(hash.as_ref().len() * 2);
+    for byte in hash.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 pub fn user_app_support_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
