@@ -5,7 +5,9 @@ mod helper_launcher;
 mod prefs;
 mod tray;
 
-use app_presence::is_any_bundle_running;
+use app_presence::{
+    AppPresenceCache, evaluate_bundle_groups, run_lsappinfo_list, should_query_app_presence,
+};
 use green_switch_core::{
     DiagnosticOptions, DiagnosticReport, DoorProfile, UserDoorPreference, UserPreferences,
     builtin_doors, find_door, run_diagnostics,
@@ -79,6 +81,8 @@ struct AppState {
     inner: Arc<StdMutex<SharedState>>,
     /// Serializes `reconcile_engine` calls so background polls never race with clicks.
     reconcile_gate: Arc<AsyncMutex<()>>,
+    /// 3-second throttled `lsappinfo` cache so app presence runs at most once per turn (B2).
+    presence_cache: Arc<StdMutex<AppPresenceCache>>,
     helper: HelperClient,
 }
 
@@ -105,6 +109,7 @@ impl AppState {
                 uninstall_post_exit_sweep_needed: false,
             })),
             reconcile_gate: Arc::new(AsyncMutex::new(())),
+            presence_cache: Arc::new(StdMutex::new(AppPresenceCache::default())),
             helper: HelperClient::default_local(),
         }
     }
@@ -122,19 +127,66 @@ impl AppState {
         }
     }
 
-    async fn build_ui_snapshot(&self) -> UiStateSnapshot {
-        let doors_def: Vec<DoorProfile> = builtin_doors();
-        // Query macOS running apps outside the state lock on a blocking thread.
-        let running_flags: Vec<bool> = tokio::task::spawn_blocking({
-            let defs = doors_def.clone();
-            move || {
-                defs.iter()
-                    .map(|def| is_any_bundle_running(&def.app_presence.macos_bundle_ids))
-                    .collect()
+    /// Evaluates running-app flags for `doors_def` enforcing B2 gating and 3 s throttling:
+    /// - Skips `lsappinfo` completely when `!window_visible && !any_auto_enabled`.
+    /// - Reuses a single `lsappinfo list` snapshot within any 3-second window (max 1x per turn).
+    async fn query_door_presence(
+        &self,
+        doors_def: &[DoorProfile],
+        window_visible: bool,
+    ) -> Vec<bool> {
+        let any_auto_enabled = {
+            let guard = self.lock_state();
+            guard
+                .preferences
+                .doors
+                .iter()
+                .any(|d| d.enabled && d.only_when_app_running)
+        };
+
+        if !should_query_app_presence(window_visible, any_auto_enabled) {
+            return vec![false; doors_def.len()];
+        }
+
+        let bundle_groups: Vec<Vec<String>> = doors_def
+            .iter()
+            .map(|def| def.app_presence.macos_bundle_ids.clone())
+            .collect();
+
+        let now = std::time::Instant::now();
+        {
+            let cache = self
+                .presence_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(snapshot) = cache.fresh_snapshot_at(now) {
+                return evaluate_bundle_groups(snapshot, &bundle_groups);
             }
-        })
-        .await
-        .unwrap_or_else(|_| vec![false; doors_def.len()]);
+        }
+
+        let fresh_snapshot = tokio::task::spawn_blocking(run_lsappinfo_list)
+            .await
+            .ok()
+            .flatten();
+
+        let Some(snapshot) = fresh_snapshot else {
+            return vec![false; doors_def.len()];
+        };
+
+        let flags = evaluate_bundle_groups(&snapshot, &bundle_groups);
+        {
+            let mut cache = self
+                .presence_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.store_snapshot_at(std::time::Instant::now(), snapshot);
+        }
+        flags
+    }
+
+    async fn build_ui_snapshot(&self, window_visible: bool) -> UiStateSnapshot {
+        let doors_def: Vec<DoorProfile> = builtin_doors();
+        let running_flags = self.query_door_presence(&doors_def, window_visible).await;
 
         let guard = self.lock_state();
         let is_en = guard.preferences.language == "en";
@@ -310,8 +362,15 @@ impl AppState {
     }
 }
 
+fn is_main_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
 async fn emit_state_update(app: &AppHandle, state: &AppState) -> UiStateSnapshot {
-    let snap = state.build_ui_snapshot().await;
+    let window_visible = is_main_window_visible(app);
+    let snap = state.build_ui_snapshot(window_visible).await;
     set_tray_visual_state(app, snap.visual_state, &snap.language);
     let _ = app.emit("state-changed", &snap);
     snap
@@ -333,6 +392,7 @@ async fn reconcile_engine_locked(
 ) -> UiStateSnapshot {
     let lang = state.current_lang();
     let is_en = lang == "en";
+    let window_visible = is_main_window_visible(app);
 
     let (door_prefs, currently_active) = {
         let guard = state.lock_state();
@@ -342,22 +402,20 @@ async fn reconcile_engine_locked(
         )
     };
 
-    let desired_door: Option<String> = tokio::task::spawn_blocking(move || {
-        door_prefs.into_iter().find_map(|pref| {
-            if !pref.enabled {
-                return None;
-            }
-            let def = find_door(&pref.door_id)?;
-            if pref.only_when_app_running
-                && !is_any_bundle_running(&def.app_presence.macos_bundle_ids)
-            {
-                return None;
-            }
-            Some(pref.door_id)
-        })
-    })
-    .await
-    .unwrap_or(None);
+    let doors_def = builtin_doors();
+    // Single throttled presence query per 3 s turn; skipped completely when !window_visible && !any_auto.
+    let running_flags = state.query_door_presence(&doors_def, window_visible).await;
+
+    let desired_door: Option<String> = door_prefs.into_iter().find_map(|pref| {
+        if !pref.enabled {
+            return None;
+        }
+        let idx = doors_def.iter().position(|d| d.id == pref.door_id)?;
+        if pref.only_when_app_running && !running_flags.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        Some(pref.door_id)
+    });
 
     let any_waiting_for_app = {
         let guard = state.lock_state();
@@ -1224,7 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn state_snapshot_is_non_blocking_and_resets_stale_non_auto_doors() {
         let state = AppState::new();
-        let snap = state.build_ui_snapshot().await;
+        let snap = state.build_ui_snapshot(false).await;
         assert!(!snap.doors.is_empty());
         assert_eq!(snap.visual_state, TrayVisualState::Gray);
     }
