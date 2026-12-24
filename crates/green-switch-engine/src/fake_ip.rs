@@ -8,6 +8,17 @@ use std::time::{Duration, Instant};
 const POOL_START: u32 = u32::from_be_bytes([198, 18, 0, 16]);
 const POOL_END: u32 = u32::from_be_bytes([198, 19, 255, 250]);
 
+/// Önbellek durumu (B4 stale-while-revalidate).
+#[derive(Debug, Clone)]
+pub enum FakeIpLookup {
+    /// Kayıt TTL içinde taze; doğrudan kullanılabilir.
+    Fresh(FakeIpEntry),
+    /// Kayıt TTL'yi geçti ama `ttl + max_stale` içinde; anında sunulup arka planda yenilenebilir.
+    Stale(FakeIpEntry),
+    /// Kayıt yok veya `max_stale` sınırını aştı; senkron DoH zorunlu.
+    ExpiredOrMissing,
+}
+
 /// Tek bir Fake-IP <-> (Alan Adı, Gerçek IP'ler) bellek içi eşlemesi.
 #[derive(Debug, Clone)]
 pub struct FakeIpEntry {
@@ -16,11 +27,16 @@ pub struct FakeIpEntry {
     pub real_ips: Vec<Ipv4Addr>,
     pub updated_at: Instant,
     pub ttl: Duration,
+    pub max_stale: Duration,
 }
 
 impl FakeIpEntry {
     pub fn is_fresh(&self) -> bool {
         self.updated_at.elapsed() < self.ttl
+    }
+
+    pub fn is_within_max_stale(&self) -> bool {
+        self.updated_at.elapsed() < self.ttl.saturating_add(self.max_stale)
     }
 }
 
@@ -36,13 +52,20 @@ struct InnerTable {
 pub struct FakeIpTable {
     inner: RwLock<InnerTable>,
     cache_ttl: Duration,
+    max_stale: Duration,
 }
 
 impl FakeIpTable {
     /// Varsayılan bellek içi DoH önbellek süresi (2 dakika; istemciye dönen DNS TTL'i 5 sn tutulur).
     pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(120);
+    /// Varsayılan azami bayat (stale-while-revalidate) penceresi (5 dakika — sınırlı süre).
+    pub const DEFAULT_MAX_STALE: Duration = Duration::from_secs(300);
 
     pub fn new(cache_ttl: Duration) -> Self {
+        Self::new_with_stale(cache_ttl, Self::DEFAULT_MAX_STALE)
+    }
+
+    pub fn new_with_stale(cache_ttl: Duration, max_stale: Duration) -> Self {
         Self {
             inner: RwLock::new(InnerTable {
                 next_cursor: POOL_START,
@@ -50,19 +73,36 @@ impl FakeIpTable {
                 by_domain: HashMap::new(),
             }),
             cache_ttl,
+            max_stale,
+        }
+    }
+
+    /// Alan adı için taze / bayat (max-stale içinde) / süresi dolmuş durumunu döndürür (B4).
+    pub fn lookup_cache_state_by_domain(&self, domain: &str) -> FakeIpLookup {
+        let key = normalize_domain(domain);
+        let Ok(guard) = self.inner.read() else {
+            return FakeIpLookup::ExpiredOrMissing;
+        };
+        let Some(fake_ip) = guard.by_domain.get(&key) else {
+            return FakeIpLookup::ExpiredOrMissing;
+        };
+        let Some(entry) = guard.by_fake_ip.get(fake_ip) else {
+            return FakeIpLookup::ExpiredOrMissing;
+        };
+        if entry.is_fresh() {
+            FakeIpLookup::Fresh(entry.clone())
+        } else if entry.is_within_max_stale() {
+            FakeIpLookup::Stale(entry.clone())
+        } else {
+            FakeIpLookup::ExpiredOrMissing
         }
     }
 
     /// Alan adı için taze bir kayıt varsa Fake-IP'sini döndürür (DoH çağrısını atlar).
     pub fn lookup_fresh_by_domain(&self, domain: &str) -> Option<FakeIpEntry> {
-        let key = normalize_domain(domain);
-        let guard = self.inner.read().ok()?;
-        let fake_ip = guard.by_domain.get(&key)?;
-        let entry = guard.by_fake_ip.get(fake_ip)?;
-        if entry.is_fresh() {
-            Some(entry.clone())
-        } else {
-            None
+        match self.lookup_cache_state_by_domain(domain) {
+            FakeIpLookup::Fresh(entry) => Some(entry),
+            FakeIpLookup::Stale(_) | FakeIpLookup::ExpiredOrMissing => None,
         }
     }
 
@@ -81,6 +121,7 @@ impl FakeIpTable {
                 real_ips,
                 updated_at: Instant::now(),
                 ttl: self.cache_ttl,
+                max_stale: self.max_stale,
             };
             guard.by_fake_ip.insert(existing_ip, entry.clone());
             return Some(entry);
@@ -104,6 +145,7 @@ impl FakeIpTable {
             real_ips,
             updated_at: Instant::now(),
             ttl: self.cache_ttl,
+            max_stale: self.max_stale,
         };
         guard.by_domain.insert(key, allocated_ip);
         guard.by_fake_ip.insert(allocated_ip, entry.clone());

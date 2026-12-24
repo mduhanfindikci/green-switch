@@ -1,4 +1,4 @@
-use crate::dns_server::LocalSplitDnsContext;
+use crate::dns_server::{DohCoalescer, LocalSplitDnsContext};
 use crate::error::EngineError;
 use crate::fake_ip::FakeIpTable;
 use crate::tunnel::{TunnelCounters, run_utun_tunnel};
@@ -120,11 +120,12 @@ impl RunningEngine {
         let counters = Arc::new(TunnelCounters::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // 2. Tünel içi (`198.18.0.2:53`) Split-DNS bağlamı (port 53 çakışması sıfır!)
+        // 2. Tünel içi (`198.18.0.2:53`) Split-DNS bağlamı (B4 SWR + singleflight, port 53 çakışması sıfır!)
+        let coalescer = Arc::new(DohCoalescer::production(tls_config, shutdown_rx.clone()));
         let dns_ctx = Arc::new(LocalSplitDnsContext {
             allowed_domains: config.door.routing_scope.domains.clone(),
             fake_ip_table: Arc::clone(&fake_ip_table),
-            tls_config,
+            coalescer,
             queries_handled: Arc::clone(&dns_queries_handled),
             queries_refused: Arc::clone(&dns_queries_refused),
         });
