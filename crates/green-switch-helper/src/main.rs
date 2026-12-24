@@ -3,36 +3,36 @@
 use clap::Parser;
 use green_switch_core::find_door;
 use green_switch_engine::{EngineConfig, RunningEngine};
-use green_switch_helper::protocol::{
-    DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse, MAX_IPC_LINE_BYTES,
+use green_switch_helper::protocol::{DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse};
+use green_switch_helper::server::{
+    IpcServerConfig, ParentAliveCheck, RequestHandler, run_ipc_server,
 };
 use green_switch_netguard::{
     AtomicSnapshotStore, UninstallEngine, UninstallOptions, lease::restore_network_to_baseline,
 };
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Mutex;
 
-/// Yeşil Anahtar — Minimal Ayrıcalıklı Ağ Yardımcısı
+/// Green Switch — Minimal Privileged Network Helper
 ///
-/// Yalnızca yetkili yerel kullanıcının (`--allowed-uid`) gönderdiği gömülü kapı komutlarını
-/// çalıştırır; UI süreci kapandığında (`--parent-pid`) ağı otomatik ilk haline döndürüp çıkar.
+/// Accepts strictly typed built-in door commands only from `--allowed-uid` (verified via
+/// kernel `peer_cred().uid()` and `0o600` socket permissions) and restores the network
+/// automatically when `--parent-pid` exits.
 #[derive(Debug, Parser)]
 #[command(name = "green-switch-helper", version, about)]
 struct Cli {
-    /// Dinlenecek yerel Unix domain socket yolu
+    /// Local Unix domain socket path to listen on
     #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
 
-    /// Sokete bağlanmasına izin verilen tek macOS kullanıcı kimliği (UID)
+    /// Single macOS user ID (UID) authorized to connect to this helper
     #[arg(long)]
     allowed_uid: u32,
 
-    /// İzlenecek arayüz (UI) süreç kimliği — UI ölürse yardımcı ağı geri yükleyip otomatik kapanır
+    /// Parent UI process ID to monitor — helper restores network and exits if parent dies
     #[arg(long)]
     parent_pid: Option<u32>,
 }
@@ -40,146 +40,85 @@ struct Cli {
 struct HelperState {
     active_door_id: Option<String>,
     engine: Option<RunningEngine>,
-    should_exit: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // `authtrampoline` kabuk çıkışı sırasında olası SIGHUP sinyallerini en başta güvenle yut.
+    // Ignore SIGHUP cleanly when launched via Authorization Services / trampoline.
     let _sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let cli = Cli::parse();
 
-    // Önceki çalışmadan kalmış eski soket dosyasını temizle
-    if cli.socket.exists() {
-        let _ = fs::remove_file(&cli.socket);
-    }
-
-    let listener = match UnixListener::bind(&cli.socket) {
-        Ok(l) => l,
-        Err(err) => {
-            eprintln!("Soket açılamadı ({}): {err}", cli.socket.display());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Sokete bağlanabilme izni ver; ancak HER bağlantıda macOS çekirdek `peer_cred().uid()`
-    // kontrolüyle YALNIZCA `--allowed-uid` (veya root) kabul edilir!
-    let _ = fs::set_permissions(&cli.socket, fs::Permissions::from_mode(0o666));
-
-    let mut state = HelperState {
+    let state = Arc::new(Mutex::new(HelperState {
         active_door_id: None,
         engine: None,
-        should_exit: false,
+    }));
+
+    let handler: RequestHandler = {
+        let shared = Arc::clone(&state);
+        Arc::new(move |request| {
+            let st = Arc::clone(&shared);
+            Box::pin(async move {
+                let mut guard = st.lock().await;
+                process_request(request, &mut guard).await
+            })
+        })
     };
 
-    let mut parent_check = tokio::time::interval(Duration::from_secs(2));
-    parent_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = parent_check.tick().await;
+    let parent_check: Option<ParentAliveCheck> = cli
+        .parent_pid
+        .map(|pid| Arc::new(move || is_process_alive(pid)) as ParentAliveCheck);
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-
-    loop {
-        if state.should_exit {
-            break;
-        }
-
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let signal_task = tokio::spawn(async move {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
-            accept_res = listener.accept() => {
-                if let Ok((stream, _addr)) = accept_res {
-                    handle_connection(stream, cli.allowed_uid, &mut state).await;
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                break;
-            }
+            _ = tokio::signal::ctrl_c() => {}
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {
-                break;
-            }
-            _ = parent_check.tick() => {
-                if let Some(pid) = cli.parent_pid
-                    && !is_process_alive(pid)
-                {
-                    break;
-                }
-            }
+            } => {}
         }
-    }
+        let _ = shutdown_tx.send(());
+    });
 
-    // Önce dinleyiciyi kapat ve soket dosyasını hemen sil ki bekleyen başka bir istemci
-    // post-exit süpürme sırasında eski sokete takılmasın!
-    drop(listener);
-    let _ = fs::remove_file(&cli.socket);
+    let config = IpcServerConfig::production(cli.socket.clone(), cli.allowed_uid);
+    let server_res = run_ipc_server(config, handler, parent_check, shutdown_rx).await;
+    signal_task.abort();
 
-    // Garantili kapanış: aktif motor varsa durdur ve ağı ilk haline döndür
-    if let Some(engine) = state.engine.take() {
+    // Guaranteed shutdown cleanup: stop active engine and restore network baseline.
+    let mut guard = state.lock().await;
+    if let Some(engine) = guard.engine.take() {
         let _ = engine.stop().await;
     }
 
-    ExitCode::SUCCESS
-}
-
-async fn handle_connection(mut stream: UnixStream, allowed_uid: u32, state: &mut HelperState) {
-    // Çekirdek seviyesi UID doğrulaması (`getpeereid` / `LOCAL_PEERCRED`)
-    let Ok(cred) = stream.peer_cred() else {
-        return;
-    };
-    let peer_uid = cred.uid();
-    if peer_uid != allowed_uid && peer_uid != 0 {
-        return;
-    }
-
-    let (read_half, mut write_half) = stream.split();
-    let mut reader = BufReader::new(read_half);
-    let mut raw_line = String::new();
-
-    match reader.read_line(&mut raw_line).await {
-        Ok(0) | Err(_) => return,
-        Ok(n) if n > MAX_IPC_LINE_BYTES => {
-            let _ = write_response(
-                &mut write_half,
-                &HelperResponse::Error {
-                    user_message_tr: "Geçersiz komut boyutu.".to_string(),
-                    technical: "IPC satırı azami boyutu aştı".to_string(),
-                },
-            )
-            .await;
-            return;
-        }
-        Ok(_) => {}
-    }
-
-    let request = match serde_json::from_str::<HelperRequest>(raw_line.trim()) {
-        Ok(req) => req,
+    match server_res {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let _ = write_response(
-                &mut write_half,
-                &HelperResponse::Error {
-                    user_message_tr: "İstek anlaşılamadı.".to_string(),
-                    technical: err.to_string(),
-                },
-            )
-            .await;
-            return;
+            eprintln!(
+                "IPC sunucusu başlatılamadı ({}): {err}",
+                cli.socket.display()
+            );
+            ExitCode::FAILURE
         }
-    };
-
-    let response = process_request(request, state).await;
-    let _ = write_response(&mut write_half, &response).await;
+    }
 }
 
-async fn process_request(request: HelperRequest, state: &mut HelperState) -> HelperResponse {
+async fn process_request(
+    request: HelperRequest,
+    state: &mut HelperState,
+) -> (HelperResponse, bool) {
     match request {
-        HelperRequest::Ping => HelperResponse::Pong {
-            helper_pid: std::process::id(),
-            active_door_id: state.active_door_id.clone(),
-        },
+        HelperRequest::Ping => (
+            HelperResponse::Pong {
+                helper_pid: std::process::id(),
+                active_door_id: state.active_door_id.clone(),
+            },
+            false,
+        ),
 
         HelperRequest::GetStatus => {
             let (lease_status, stats) = match &state.engine {
@@ -189,33 +128,41 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                 ),
                 None => (None, None),
             };
-            HelperResponse::Status {
-                active_door_id: state.active_door_id.clone(),
-                lease_status,
-                stats,
-            }
+            (
+                HelperResponse::Status {
+                    active_door_id: state.active_door_id.clone(),
+                    lease_status,
+                    stats,
+                },
+                false,
+            )
         }
 
         HelperRequest::StartDoor { door_id } => {
-            // Aynı kapı zaten açıksa tekrar başlatma
             if state.active_door_id.as_deref() == Some(door_id.as_str())
                 && let Some(engine) = &state.engine
             {
-                return HelperResponse::DoorStarted {
-                    door_id,
-                    lease_status: engine.inspect_lease_status().ok(),
-                };
+                return (
+                    HelperResponse::DoorStarted {
+                        door_id,
+                        lease_status: engine.inspect_lease_status().ok(),
+                    },
+                    false,
+                );
             }
 
-            // Yalnızca derleme zamanında gömülü profiller kabul edilir!
             let Some(door) = find_door(&door_id) else {
-                return HelperResponse::Error {
-                    user_message_tr: format!("'{door_id}' kapı profili bu sürümde tanımlı değil."),
-                    technical: format!("unknown built-in door: {door_id}"),
-                };
+                return (
+                    HelperResponse::Error {
+                        user_message_tr: format!(
+                            "'{door_id}' kapı profili bu sürümde tanımlı değil."
+                        ),
+                        technical: format!("unknown built-in door: {door_id}"),
+                    },
+                    false,
+                );
             };
 
-            // Önce başka açık kapı varsa temizce kapat
             if let Some(prev) = state.engine.take() {
                 let _ = prev.stop().await;
                 state.active_door_id = None;
@@ -228,21 +175,27 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                     let lease_status = engine.inspect_lease_status().ok();
                     state.active_door_id = Some(door_id.clone());
                     state.engine = Some(engine);
-                    HelperResponse::DoorStarted {
-                        door_id,
-                        lease_status,
-                    }
+                    (
+                        HelperResponse::DoorStarted {
+                            door_id,
+                            lease_status,
+                        },
+                        false,
+                    )
                 }
-                Err(err) => HelperResponse::Error {
-                    user_message_tr: err.user_message_tr(),
-                    technical: err.to_string(),
-                },
+                Err(err) => (
+                    HelperResponse::Error {
+                        user_message_tr: err.user_message_tr(),
+                        technical: err.to_string(),
+                    },
+                    false,
+                ),
             }
         }
 
         HelperRequest::StopDoor => {
             state.active_door_id = None;
-            if let Some(engine) = state.engine.take() {
+            let resp = if let Some(engine) = state.engine.take() {
                 match engine.stop().await {
                     Ok(restore) => HelperResponse::DoorStopped { restore },
                     Err(err) => HelperResponse::Error {
@@ -259,7 +212,8 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                         technical: err.to_string(),
                     },
                 }
-            }
+            };
+            (resp, false)
         }
 
         HelperRequest::RestoreNetwork => {
@@ -268,13 +222,14 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                 let _ = engine.stop().await;
             }
             let backup_path = AtomicSnapshotStore::default_path();
-            match restore_network_to_baseline(&backup_path) {
+            let resp = match restore_network_to_baseline(&backup_path) {
                 Ok(restore) => HelperResponse::NetworkRestored { restore },
                 Err(err) => HelperResponse::Error {
                     user_message_tr: err.user_message_tr(),
                     technical: err.to_string(),
                 },
-            }
+            };
+            (resp, false)
         }
 
         HelperRequest::UninstallAll { include_app_bundle } => {
@@ -283,17 +238,16 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
                 let _ = engine.stop().await;
             }
 
-            // Güvenlik sınırı (A1): Root yardımcı YALNIZCA sabit sistem yollarını temizler;
-            // istemci kaynaklı user_home veya kullanıcı dizini özyinelemeli silmesi ASLA yapmaz.
+            // Security boundary (A1): root helper ONLY cleans fixed system paths.
             let opts = UninstallOptions::system_only(false, include_app_bundle);
-            state.should_exit = true;
-            match UninstallEngine::execute(&opts) {
+            let resp = match UninstallEngine::execute(&opts) {
                 Ok(report) => HelperResponse::Uninstalled { report },
                 Err(err) => HelperResponse::Error {
                     user_message_tr: err.user_message_tr(),
                     technical: err.to_string(),
                 },
-            }
+            };
+            (resp, true)
         }
 
         HelperRequest::ShutdownHelper => {
@@ -303,23 +257,9 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
             } else {
                 None
             };
-            state.should_exit = true;
-            HelperResponse::ShuttingDown { restore }
+            (HelperResponse::ShuttingDown { restore }, true)
         }
     }
-}
-
-async fn write_response(
-    writer: &mut tokio::net::unix::WriteHalf<'_>,
-    resp: &HelperResponse,
-) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(resp).unwrap_or_else(|_| {
-        r#"{"type":"error","user_message_tr":"Yanıt oluşturulamadı.","technical":"serialize error"}"#
-            .to_string()
-    });
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await
 }
 
 fn is_process_alive(pid: u32) -> bool {

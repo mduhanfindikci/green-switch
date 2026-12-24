@@ -1,7 +1,7 @@
-use crate::protocol::{DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse};
+use crate::protocol::{DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse, MAX_IPC_LINE_BYTES};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -87,10 +87,10 @@ impl HelperClient {
             .map_err(HelperClientError::Io)?;
         write_half.flush().await.map_err(HelperClientError::Io)?;
 
-        let mut reader = BufReader::new(read_half);
-        let mut resp_line = String::new();
-        let n = reader
-            .read_line(&mut resp_line)
+        let mut limited = BufReader::new(read_half).take((MAX_IPC_LINE_BYTES + 1) as u64);
+        let mut resp_buf = Vec::new();
+        let n = limited
+            .read_until(b'\n', &mut resp_buf)
             .await
             .map_err(HelperClientError::Io)?;
         if n == 0 {
@@ -98,8 +98,73 @@ impl HelperClient {
                 "Yardımcı yanıt vermeden bağlantıyı kapattı".to_string(),
             ));
         }
+        if resp_buf.len() > MAX_IPC_LINE_BYTES {
+            return Err(HelperClientError::Codec(
+                "Yardımcı yanıtı azami IPC çerçeve boyutunu aştı".to_string(),
+            ));
+        }
+        if !resp_buf.ends_with(b"\n") {
+            return Err(HelperClientError::Codec(
+                "Yardımcı yanıtı satır sonu olmadan kesildi".to_string(),
+            ));
+        }
+        let resp_line = std::str::from_utf8(&resp_buf)
+            .map_err(|err| HelperClientError::Codec(format!("Geçersiz UTF-8 yanıtı: {err}")))?;
 
-        serde_json::from_str::<HelperResponse>(resp_line.trim())
+        serde_json::from_str::<HelperResponse>(resp_line.trim_end_matches(['\r', '\n']))
             .map_err(|err| HelperClientError::Codec(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixListener;
+
+    fn unique_client_sock(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("gs_cli_{tag}_{}_{id}.sock", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn client_rejects_oversized_and_unterminated_responses() {
+        let sock = unique_client_sock("resp_guard");
+        let _ = std::fs::remove_file(&sock);
+        let listener_res = UnixListener::bind(&sock);
+        assert!(listener_res.is_ok(), "bind failed: {listener_res:?}");
+        if let Ok(listener) = listener_res {
+            let server = tokio::spawn(async move {
+                // 1. Aşırı uzun yanıt (> MAX_IPC_LINE_BYTES)
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut huge = vec![b' '; MAX_IPC_LINE_BYTES + 64];
+                    huge.push(b'\n');
+                    let _ = s.write_all(&huge).await;
+                }
+                // 2. Satır sonu (\n) olmadan kesilen yanıt
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let _ = s
+                        .write_all(br#"{"type":"pong","helper_pid":1,"active_door_id":null}"#)
+                        .await;
+                    let _ = s.shutdown().await;
+                }
+            });
+
+            let client = HelperClient::new(sock.clone());
+            let r1 = client.send(&HelperRequest::Ping).await;
+            assert!(
+                matches!(r1, Err(HelperClientError::Codec(_))),
+                "oversized server response must be rejected: {r1:?}"
+            );
+            let r2 = client.send(&HelperRequest::Ping).await;
+            assert!(
+                matches!(r2, Err(HelperClientError::Codec(_))),
+                "unterminated server response must be rejected: {r2:?}"
+            );
+
+            let _ = server.await;
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 }

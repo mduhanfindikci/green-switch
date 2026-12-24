@@ -8,6 +8,8 @@
 
 pub mod client;
 pub mod protocol;
+pub mod server;
 
 pub use client::{HelperClient, HelperClientError, default_socket_path};
-pub use protocol::{DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse};
+pub use protocol::{DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse, MAX_IPC_LINE_BYTES};
+pub use server::{IpcServerConfig, is_authorized_peer_uid, run_ipc_server};

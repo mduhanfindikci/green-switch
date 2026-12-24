@@ -24,6 +24,29 @@ pub enum HelperRequest {
     ShutdownHelper,
 }
 
+impl HelperRequest {
+    /// Strict IPC JSON parser: enforces object structure, rejects unknown commands,
+    /// and rejects unexpected extra fields even on unit variants (closing serde's
+    /// internally-tagged unit-variant quirk).
+    pub fn parse_strict(raw: &str) -> Result<Self, String> {
+        let val: serde_json::Value = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+        let Some(obj) = val.as_object() else {
+            return Err("IPC request must be a JSON object".to_string());
+        };
+        let Some(tag) = obj.get("type").and_then(|v| v.as_str()) else {
+            return Err("IPC request missing string 'type' field".to_string());
+        };
+        if matches!(
+            tag,
+            "ping" | "get_status" | "stop_door" | "restore_network" | "shutdown_helper"
+        ) && obj.len() != 1
+        {
+            return Err(format!("unexpected extra field(s) in '{tag}' request"));
+        }
+        serde_json::from_value::<Self>(val).map_err(|err| err.to_string())
+    }
+}
+
 /// Yardımcının UI sürecine döndüğü tipli yanıtlar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
