@@ -38,6 +38,7 @@ pub struct SCDynamicStoreContext {
     pub copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
 }
 
+// SAFETY: Apple macOS SystemConfiguration.framework (`SCDynamicStore.h`) stable C-ABI declarations.
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
     pub fn SCDynamicStoreCreate(

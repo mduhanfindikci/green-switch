@@ -19,6 +19,7 @@ use core_foundation_sys::base::{CFRelease, kCFAllocatorDefault};
 use core_foundation_sys::runloop::CFRunLoopSourceRef;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc;
@@ -39,6 +40,7 @@ const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
 const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
 const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xE000_0300;
 
+// SAFETY: Apple macOS IOKit framework (`IOPMLib.h`) stable C-ABI declarations.
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IORegisterForSystemPower(
@@ -63,35 +65,41 @@ pub enum PowerNetworkEvent {
     PrimaryNetworkChanged { changed_keys: Vec<String> },
 }
 
+const POWER_EVENT_CHANNEL_CAPACITY: usize = 64;
+
 struct CallbackContext {
     root_port: IoConnectT,
-    tx: mpsc::UnboundedSender<PowerNetworkEvent>,
+    tx: mpsc::Sender<PowerNetworkEvent>,
 }
 
 /// Olay güdümlü macOS uyku/uyanma ve ağ izleyici tutamacı.
 #[derive(Debug)]
 pub struct PowerNetworkWatcher {
     run_loop: Arc<Mutex<Option<CFRunLoop>>>,
+    stop_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PowerNetworkWatcher {
-    /// Arka plan `CFRunLoop` izleyicisini başlatır ve olay alıcısını döndürür.
-    pub fn start() -> (Self, mpsc::UnboundedReceiver<PowerNetworkEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    /// Arka plan `CFRunLoop` izleyicisini başlatır ve sınırlı olay alıcısını döndürür.
+    pub fn start() -> (Self, mpsc::Receiver<PowerNetworkEvent>) {
+        let (tx, rx) = mpsc::channel(POWER_EVENT_CHANNEL_CAPACITY);
         let run_loop_slot: Arc<Mutex<Option<CFRunLoop>>> = Arc::new(Mutex::new(None));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let slot_clone = Arc::clone(&run_loop_slot);
+        let stop_clone = Arc::clone(&stop_requested);
 
         let handle = thread::Builder::new()
             .name("gs-power-net-watch".to_string())
             .spawn(move || {
-                run_watcher_loop(tx, slot_clone);
+                run_watcher_loop(tx, slot_clone, stop_clone);
             })
             .ok();
 
         (
             Self {
                 run_loop: run_loop_slot,
+                stop_requested,
                 thread: handle,
             },
             rx,
@@ -99,6 +107,7 @@ impl PowerNetworkWatcher {
     }
 
     pub fn stop(&mut self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.run_loop.lock()
             && let Some(rl) = guard.take()
         {
@@ -117,12 +126,20 @@ impl Drop for PowerNetworkWatcher {
 }
 
 fn run_watcher_loop(
-    tx: mpsc::UnboundedSender<PowerNetworkEvent>,
+    tx: mpsc::Sender<PowerNetworkEvent>,
     run_loop_slot: Arc<Mutex<Option<CFRunLoop>>>,
+    stop_requested: Arc<AtomicBool>,
 ) {
     let current_rl = CFRunLoop::get_current();
     if let Ok(mut guard) = run_loop_slot.lock() {
         *guard = Some(current_rl.clone());
+    }
+    // Yarış koruması: `start()` hemen ardından `stop()` çağrıldıysa `run_current()`'a hiç girme.
+    if stop_requested.load(Ordering::SeqCst) {
+        if let Ok(mut guard) = run_loop_slot.lock() {
+            let _ = guard.take();
+        }
+        return;
     }
 
     let ctx = Box::new(CallbackContext { root_port: 0, tx });
@@ -194,7 +211,9 @@ fn run_watcher_loop(
     }
 
     // `CFRunLoop::run_current` durdurulana (`rl.stop()`) kadar %0 CPU ile olay bekler.
-    CFRunLoop::run_current();
+    if !stop_requested.load(Ordering::SeqCst) {
+        CFRunLoop::run_current();
+    }
 
     // Temiz kapanış sırası (Apple `IOPMLib.h` zorunlu sırası):
     // SAFETY: Tüm kaynaklar yukarıda bu iş parçacığında oluşturuldu; CFRunLoop durduktan sonra
@@ -233,14 +252,14 @@ unsafe extern "C" fn power_callback(
             }
         }
         K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
-            let _ = ctx.tx.send(PowerNetworkEvent::SystemWillSleep);
+            let _ = ctx.tx.try_send(PowerNetworkEvent::SystemWillSleep);
             // SAFETY: Uykuyu geciktirmemek için anında `IOAllowPowerChange` çağrılır.
             unsafe {
                 let _ = IOAllowPowerChange(ctx.root_port, message_argument as isize);
             }
         }
         K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
-            let _ = ctx.tx.send(PowerNetworkEvent::SystemDidWake);
+            let _ = ctx.tx.try_send(PowerNetworkEvent::SystemDidWake);
         }
         _ => {}
     }
@@ -266,7 +285,7 @@ unsafe extern "C" fn sc_network_callback(
     }
     let _ = ctx
         .tx
-        .send(PowerNetworkEvent::PrimaryNetworkChanged { changed_keys: keys });
+        .try_send(PowerNetworkEvent::PrimaryNetworkChanged { changed_keys: keys });
 }
 
 #[cfg(test)]
@@ -281,5 +300,14 @@ mod tests {
         watcher.stop();
         // İkinci kez stop çağırmak idempotent ve güvenli olmalı
         watcher.stop();
+    }
+
+    #[test]
+    fn immediate_stop_after_start_never_deadlocks() {
+        for _ in 0..5 {
+            let (mut watcher, _rx) = PowerNetworkWatcher::start();
+            // Arka plan thread'i CFRunLoop'u kaydetmeden hemen stop() çağrısı yarışı
+            watcher.stop();
+        }
     }
 }

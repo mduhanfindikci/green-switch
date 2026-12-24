@@ -22,6 +22,9 @@ const CLIENT_FAKE_IP_TTL_SECS: u32 = 5;
 const DOH_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// Arka plan stale-while-revalidate DoH yenilemeleri için üst sınır (B4).
 pub const MAX_CONCURRENT_BG_REFRESHES: usize = 8;
+/// Yerel DNS UDP/TCP dinleyicisi eşzamanlı görev üst sınırı (Faz 3).
+const MAX_IN_FLIGHT_DNS_QUERIES: usize = 64;
+const TCP_DNS_IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Varsayılan resolver yapılandırma kimliği (singleflight anahtar bileşeni).
 pub const DEFAULT_RESOLVER_PROFILE: &str = "doh-direct-cf-google-v1";
 
@@ -331,7 +334,10 @@ async fn run_udp_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut buf = vec![0_u8; 4096];
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_DNS_QUERIES));
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
+        while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -342,10 +348,14 @@ async fn run_udp_loop(
                 let Ok((n, peer)) = recv_res else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    continue;
+                };
                 let packet = buf[..n].to_vec();
                 let sock = Arc::clone(&socket);
                 let c = Arc::clone(&ctx);
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     if let Some(reply) = handle_dns_wire_packet(&packet, &c).await {
                         let _ = sock.send_to(&reply, peer).await;
                     }
@@ -353,6 +363,8 @@ async fn run_udp_loop(
             }
         }
     }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn run_tcp_loop(
@@ -360,7 +372,10 @@ async fn run_tcp_loop(
     ctx: Arc<LocalSplitDnsContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_DNS_QUERIES));
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
+        while tasks.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -371,10 +386,20 @@ async fn run_tcp_loop(
                 let Ok((mut stream, _peer)) = accept_res else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let c = Arc::clone(&ctx);
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     let mut len_buf = [0_u8; 2];
-                    if stream.read_exact(&mut len_buf).await.is_err() {
+                    if tokio::time::timeout(TCP_DNS_IO_TIMEOUT, stream.read_exact(&mut len_buf))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                    {
                         return;
                     }
                     let msg_len = usize::from(u16::from_be_bytes(len_buf));
@@ -382,20 +407,30 @@ async fn run_tcp_loop(
                         return;
                     }
                     let mut packet = vec![0_u8; msg_len];
-                    if stream.read_exact(&mut packet).await.is_err() {
+                    if tokio::time::timeout(TCP_DNS_IO_TIMEOUT, stream.read_exact(&mut packet))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                    {
                         return;
                     }
                     if let Some(reply) = handle_dns_wire_packet(&packet, &c).await
                         && let Ok(reply_len) = u16::try_from(reply.len())
                     {
-                        let _ = stream.write_all(&reply_len.to_be_bytes()).await;
-                        let _ = stream.write_all(&reply).await;
-                        let _ = stream.flush().await;
+                        let _ = tokio::time::timeout(TCP_DNS_IO_TIMEOUT, async {
+                            stream.write_all(&reply_len.to_be_bytes()).await?;
+                            stream.write_all(&reply).await?;
+                            stream.flush().await
+                        })
+                        .await;
                     }
                 });
             }
         }
     }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }
 
 /// Tek bir RFC 1035 DNS sorgusunu işleyip yanıt baytlarını üretir (B4 SWR + Singleflight).

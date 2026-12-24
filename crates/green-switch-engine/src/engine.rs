@@ -165,11 +165,15 @@ impl RunningEngine {
                                 | green_switch_netguard::darwin_power::PowerNetworkEvent::PrimaryNetworkChanged { .. }
                         ) {
                             tokio::time::sleep(Duration::from_millis(500)).await;
-                            if let Ok(guard) = power_lease.lock()
-                                && let Some(ref active) = *guard
-                            {
-                                let _ = active.heal_after_wake_or_network_change();
-                            }
+                            let lease_for_heal = Arc::clone(&power_lease);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(guard) = lease_for_heal.lock()
+                                    && let Some(ref active) = *guard
+                                {
+                                    let _ = active.heal_after_wake_or_network_change();
+                                }
+                            })
+                            .await;
                         }
                     }
                 }

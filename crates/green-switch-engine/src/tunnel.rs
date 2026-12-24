@@ -35,6 +35,8 @@ const UTUN_RX_BATCH_SIZE: usize = 32;
 const HALF_OPEN_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const IN_TUNNEL_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const IN_TUNNEL_DNS_PORT: u16 = 53;
+/// Tünel içi eşzamanlı DNS görev sınırı (Faz 3: sınırsız `tokio::spawn` önleme).
+const MAX_IN_FLIGHT_TUNNEL_DNS: usize = 64;
 
 /// Tünelin paylaştığı atomik sayaçlar (yalnızca bellek içi, sıfır PII).
 #[derive(Debug, Default)]
@@ -268,8 +270,11 @@ pub async fn run_utun_tunnel(
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(UTUN_RX_BATCH_SIZE);
     let mut scratch_handles: Vec<SocketHandle> = Vec::with_capacity(64);
     let mut scratch_to_remove: Vec<SocketHandle> = Vec::with_capacity(16);
+    let dns_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_TUNNEL_DNS));
+    let mut dns_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
+        while dns_tasks.try_join_next().is_some() {}
         let now = smol_now(started_at);
         let poll_delay = iface.poll_delay(now, &sockets);
 
@@ -322,27 +327,30 @@ pub async fn run_utun_tunnel(
                                 if parsed.dst_ip == IN_TUNNEL_DNS_IP
                                     && parsed.dst_port == IN_TUNNEL_DNS_PORT
                                 {
-                                    let dns_query = parsed.payload.to_vec();
-                                    let dst_ip = parsed.dst_ip;
-                                    let dst_port = parsed.dst_port;
-                                    let src_ip = parsed.src_ip;
-                                    let src_port = parsed.src_port;
-                                    let ctx = Arc::clone(&dns_ctx);
-                                    let reply_tx = udp_reply_tx.clone();
-                                    tokio::spawn(async move {
-                                        if let Some(dns_reply) =
-                                            handle_dns_wire_packet(&dns_query, &ctx).await
-                                            && let Some(ip_reply) = build_ipv4_udp_packet(
-                                                dst_ip,
-                                                dst_port,
-                                                src_ip,
-                                                src_port,
-                                                &dns_reply,
-                                            )
-                                        {
-                                            let _ = reply_tx.send(ip_reply).await;
-                                        }
-                                    });
+                                    if let Ok(permit) = Arc::clone(&dns_slots).try_acquire_owned() {
+                                        let dns_query = parsed.payload.to_vec();
+                                        let dst_ip = parsed.dst_ip;
+                                        let dst_port = parsed.dst_port;
+                                        let src_ip = parsed.src_ip;
+                                        let src_port = parsed.src_port;
+                                        let ctx = Arc::clone(&dns_ctx);
+                                        let reply_tx = udp_reply_tx.clone();
+                                        dns_tasks.spawn(async move {
+                                            let _permit = permit;
+                                            if let Some(dns_reply) =
+                                                handle_dns_wire_packet(&dns_query, &ctx).await
+                                                && let Some(ip_reply) = build_ipv4_udp_packet(
+                                                    dst_ip,
+                                                    dst_port,
+                                                    src_ip,
+                                                    src_port,
+                                                    &dns_reply,
+                                                )
+                                            {
+                                                let _ = reply_tx.send(ip_reply).await;
+                                            }
+                                        });
+                                    }
                                 } else {
                                     udp_bridge.handle_uplink_parsed(parsed).await;
                                 }
@@ -390,7 +398,9 @@ pub async fn run_utun_tunnel(
         }
     }
 
-    // Temiz kapanış: tüm aktif dış görevleri sonlandır
+    // Temiz kapanış: tüm aktif dış görevleri ve bekleyen tünel içi DNS görevlerini sonlandır
+    dns_tasks.abort_all();
+    while dns_tasks.join_next().await.is_some() {}
     udp_bridge.shutdown_all();
     for (_, bridge) in bridges.drain() {
         bridge.task.abort();

@@ -175,6 +175,12 @@ struct UdpFlowEntry {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for UdpFlowEntry {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// `utun` üzerinden Fake-IP'ye gelen UDP paketleri için bellek içi NAT köprüsü.
 #[derive(Debug)]
 pub struct UdpNatBridge {

@@ -8,6 +8,27 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(not(unix), test))]
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// Süreç içi kurtarma serileştirme kilidi: iki eşzamanlı geri yükleme çağrısı asla çakışmaz (Faz 3).
+fn recovery_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Başka bir VPN veya Fake-IP tünelinin (`198.18.0.0/15`) halihazırda başka bir `utun` üzerinde
+/// aktif olup olmadığını salt okunur baseline üzerinden tespit eder (Faz 3).
+pub fn detect_conflicting_vpn_on_split_cidr(baseline: &NetworkBaselineSnapshot) -> Option<String> {
+    if baseline.green_switch_sc_dns_present {
+        return None;
+    }
+    let iface = baseline.split_cidr_route_interface.as_deref()?;
+    if iface.starts_with("utun") {
+        Some(iface.to_string())
+    } else {
+        None
+    }
+}
 
 /// Ephemeral ağ kiralaması için yapılandırma.
 #[derive(Debug, Clone)]
@@ -89,6 +110,14 @@ impl EphemeralNetworkLease {
                 fresh
             }
         };
+
+        // Başka bir VPN/tünel `198.18.0.0/15` alt ağını zaten başka bir `utun` üzerinde
+        // kullanıyorsa sessizce onun rotasını ezmek yerine açık hata döndür (Faz 3).
+        if let Some(other_utun) = detect_conflicting_vpn_on_split_cidr(&baseline) {
+            return Err(NetGuardError::UtunError(format!(
+                "198.18.0.0/15 alt ağı halihazırda başka bir VPN/tünel ({other_utun}) tarafından kullanılıyor. Çakışmayı önlemek için diğer VPN'i kapatıp tekrar deneyin."
+            )));
+        }
 
         // 1. Çekirdek ömrüne bağlı `utun` arayüzünü aç ve yalnızca `198.18.0.0/15` rotasını ekle.
         let utun = crate::darwin_utun::EphemeralUtun::open_and_configure()?;
@@ -192,12 +221,13 @@ pub fn restore_network_to_baseline(backup_path: &Path) -> Result<RestoreReport, 
     restore_and_verify_with_baseline(saved_baseline, &store, Path::new("/etc/resolver"))
 }
 
-/// Test edilebilir çekirdek geri yükleme fonksiyonu.
+/// Test edilebilir çekirdek geri yükleme fonksiyonu (idempotent ve eşzamanlı çağrılara karşı kilitli).
 pub fn restore_and_verify_with_baseline(
     saved_baseline: Option<NetworkBaselineSnapshot>,
     store: &AtomicSnapshotStore,
     resolver_dir: &Path,
 ) -> Result<RestoreReport, NetGuardError> {
+    let _recovery_guard = recovery_mutex().lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(target_os = "macos")]
     let removed_sc_dns_keys =
         crate::darwin_scstore::force_remove_green_switch_sc_keys().unwrap_or(false);
@@ -338,5 +368,92 @@ mod tests {
         assert!(!gs_file.exists(), "Yönetilen dosya silinmiş olmalı");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_conflicting_third_party_vpn_on_split_cidr() {
+        let mut snap = NetworkBaselineSnapshot {
+            captured_epoch_secs: 0,
+            primary_interface: Some("en0".to_string()),
+            primary_service_id: None,
+            default_gateway: Some("192.168.1.1".to_string()),
+            global_dns_servers: vec!["192.168.1.1".to_string()],
+            scutil_dns_sha256: "abc".to_string(),
+            split_cidr_route_interface: Some("utun6".to_string()),
+            existing_utun_interfaces: vec!["utun6".to_string()],
+            etc_resolver_files: vec![],
+            green_switch_sc_dns_present: false,
+            root_ca_installed_by_app: false,
+        };
+        assert_eq!(
+            detect_conflicting_vpn_on_split_cidr(&snap),
+            Some("utun6".to_string())
+        );
+
+        // Eğer mevcut SC-DNS kaydı bizimse (crash sonrası yeniden açılış), çakışma sayılmaz
+        snap.green_switch_sc_dns_present = true;
+        assert_eq!(detect_conflicting_vpn_on_split_cidr(&snap), None);
+
+        // Normal fiziksel arayüzde (`en0`) çakışma yok
+        snap.green_switch_sc_dns_present = false;
+        snap.split_cidr_route_interface = Some("en0".to_string());
+        assert_eq!(detect_conflicting_vpn_on_split_cidr(&snap), None);
+    }
+
+    #[test]
+    fn concurrent_restore_calls_are_serialized_and_idempotent() {
+        let base = std::env::temp_dir().join(format!("gs_conc_restore_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let res_dir = base.join("resolver");
+        let backup = base.join("com.greenswitch.app/baseline.json");
+        assert!(fs::create_dir_all(&res_dir).is_ok());
+        assert!(
+            fs::write(
+                res_dir.join("discord.com"),
+                format!("{RESOLVER_MANAGED_MARKER}\nnameserver 198.18.0.2\n")
+            )
+            .is_ok()
+        );
+        let store = AtomicSnapshotStore::new(backup);
+        let snap = NetworkBaselineSnapshot {
+            captured_epoch_secs: 0,
+            primary_interface: Some("en0".to_string()),
+            primary_service_id: None,
+            default_gateway: Some("192.168.1.1".to_string()),
+            global_dns_servers: vec!["192.168.1.1".to_string()],
+            scutil_dns_sha256: "abc".to_string(),
+            split_cidr_route_interface: Some("en0".to_string()),
+            existing_utun_interfaces: vec![],
+            etc_resolver_files: vec![],
+            green_switch_sc_dns_present: false,
+            root_ca_installed_by_app: false,
+        };
+        assert!(store.write_atomic(&snap).is_ok());
+
+        // 4 paralel iş parçacığı aynı anda kurtarma çalıştırıyor: kilit sayesinde çakışmadan hepsi Ok dönmeli
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let st = store.clone();
+            let rd = res_dir.clone();
+            let sn = snap.clone();
+            threads.push(std::thread::spawn(move || {
+                restore_and_verify_with_baseline(Some(sn), &st, &rd)
+            }));
+        }
+        for th in threads {
+            let res = th.join();
+            assert!(
+                matches!(res, Ok(Ok(_))),
+                "concurrent restore failed: {res:?}"
+            );
+        }
+        assert!(!res_dir.join("discord.com").exists());
+        assert!(!store.exists());
+
+        // İkinci kez tekrar çağırmak da tamamen idempotent olmalı
+        let second = restore_and_verify_with_baseline(Some(snap), &store, &res_dir);
+        assert!(second.is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
