@@ -14,6 +14,9 @@ use tokio::time::timeout;
 /// Post-Quantum X25519MLKEM768 ClientHello (~1.7 KiB) kayıtlarını eksiksiz toplar.
 const MAX_TLS_CLIENT_HELLO_BYTES: usize = 5 + 16_384;
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// RFC 8305 tarzı bağlantı yarışı aralığı (B5): ilk aday 250 ms içinde bağlanmazsa sıradaki aday yarışa başlar.
+pub const CONNECT_STAGGER_DELAY: Duration = Duration::from_millis(250);
+const MAX_CONNECT_CANDIDATES: usize = 8;
 const CLIENT_HELLO_GATHER_TIMEOUT: Duration = Duration::from_millis(600);
 const INTER_RECORD_DELAY: Duration = Duration::from_millis(8);
 
@@ -269,14 +272,150 @@ async fn send_initial_payload_with_tls_desync<W: AsyncWriteExt + Unpin>(
     true
 }
 
-async fn connect_first_reachable(real_ips: &[Ipv4Addr], port: u16) -> Option<TcpStream> {
-    for &ip in real_ips {
-        let dest = SocketAddr::new(IpAddr::V4(ip), port);
-        if let Ok(Ok(stream)) = timeout(OUTBOUND_CONNECT_TIMEOUT, TcpStream::connect(dest)).await {
-            return Some(stream);
+/// Adres listesindeki ilk ailenin önceliğini (IPv4 veya IPv6) koruyarak yinelenenleri eler
+/// ve karışık aile varsa RFC 8305 tarzı dönüşümlü yarış sırası oluşturur (B5).
+pub fn order_connect_candidates(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let Some(first) = addrs.first() else {
+        return Vec::new();
+    };
+    let primary_is_v4 = first.is_ipv4();
+
+    for &addr in addrs {
+        if primary.contains(&addr) || secondary.contains(&addr) {
+            continue;
+        }
+        if addr.is_ipv4() == primary_is_v4 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
         }
     }
-    None
+
+    let mut ordered =
+        Vec::with_capacity((primary.len() + secondary.len()).min(MAX_CONNECT_CANDIDATES));
+    let mut p_iter = primary.into_iter();
+    let mut s_iter = secondary.into_iter();
+    while ordered.len() < MAX_CONNECT_CANDIDATES {
+        match (p_iter.next(), s_iter.next()) {
+            (Some(p), Some(s)) => {
+                ordered.push(p);
+                if ordered.len() < MAX_CONNECT_CANDIDATES {
+                    ordered.push(s);
+                }
+            }
+            (Some(p), None) => ordered.push(p),
+            (None, Some(s)) => ordered.push(s),
+            (None, None) => break,
+        }
+    }
+    ordered
+}
+
+/// 250 ms aralıklı TCP bağlantı yarışı (B5):
+/// - İlk aday `t = 0`'da başlar; `stagger` (250 ms) içinde bağlanmazsa (veya daha erken hata verirse)
+///   bir sonraki aday paralel olarak başlatılır.
+/// - İlk başarılı bağlantıda `JoinSet::abort_all()` + tam drain ile kaybeden tüm görevler ve
+///   olası soketler anında iptal edilip kapatılır (sıfır soket/task sızıntısı).
+pub async fn connect_first_reachable_addrs_with<T, F, Fut>(
+    addrs: &[SocketAddr],
+    stagger: Duration,
+    attempt_timeout: Duration,
+    dial: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = std::io::Result<T>> + Send + 'static,
+{
+    let candidates = order_connect_candidates(addrs);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut in_flight: tokio::task::JoinSet<Option<T>> = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+
+    let spawn_next = |idx: usize,
+                      set: &mut tokio::task::JoinSet<Option<T>>,
+                      cands: &[SocketAddr],
+                      dial_fn: &F| {
+        let dest = cands[idx];
+        let f = dial_fn.clone();
+        set.spawn(async move {
+            match timeout(attempt_timeout, f(dest)).await {
+                Ok(Ok(conn)) => Some(conn),
+                _ => None,
+            }
+        });
+    };
+
+    // İlk aday her zaman öncelikli olarak t=0'da başlar.
+    spawn_next(next_idx, &mut in_flight, &candidates, &dial);
+    next_idx += 1;
+
+    let mut winner: Option<T> = None;
+
+    while !in_flight.is_empty() {
+        if next_idx < candidates.len() {
+            tokio::select! {
+                biased;
+                joined = in_flight.join_next() => {
+                    match joined {
+                        Some(Ok(Some(conn))) => {
+                            winner = Some(conn);
+                            break;
+                        }
+                        Some(_) => {
+                            // Önceki aday hızlıca hata verdiyse (örn. ECONNREFUSED), 250 ms beklemeden
+                            // sıradaki adayı hemen başlat!
+                            if in_flight.is_empty() && next_idx < candidates.len() {
+                                spawn_next(next_idx, &mut in_flight, &candidates, &dial);
+                                next_idx += 1;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(stagger) => {
+                    spawn_next(next_idx, &mut in_flight, &candidates, &dial);
+                    next_idx += 1;
+                }
+            }
+        } else {
+            match in_flight.join_next().await {
+                Some(Ok(Some(conn))) => {
+                    winner = Some(conn);
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+
+    // İlk başarıda (veya çıkışta) kaybeden tüm görevleri iptal et ve tamamen boşalt (0 sızıntı).
+    in_flight.abort_all();
+    while let Some(res) = in_flight.join_next().await {
+        drop(res);
+    }
+
+    winner
+}
+
+async fn connect_first_reachable(real_ips: &[Ipv4Addr], port: u16) -> Option<TcpStream> {
+    let addrs: Vec<SocketAddr> = real_ips
+        .iter()
+        .map(|&ip| SocketAddr::new(IpAddr::V4(ip), port))
+        .collect();
+    connect_first_reachable_addrs_with(
+        &addrs,
+        CONNECT_STAGGER_DELAY,
+        OUTBOUND_CONNECT_TIMEOUT,
+        TcpStream::connect,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -485,5 +624,124 @@ mod tests {
 
         assert_eq!(total_received, TOTAL_BYTES);
         assert_eq!(budget.available_permits(), DOWNLINK_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn b5_order_connect_candidates_preserves_primary_family_priority_and_dedups() {
+        use std::net::Ipv6Addr;
+
+        let v4_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 138, 1)), 443);
+        let v4_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 138, 2)), 443);
+        let v6_a = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+
+        // IPv4 ilk sıradaysa IPv4 öncelikli kalır, IPv6 2. sırada yarışa katılır
+        let ordered_v4_first = order_connect_candidates(&[v4_a, v4_b, v4_a, v6_a]);
+        assert_eq!(ordered_v4_first, vec![v4_a, v6_a, v4_b]);
+
+        // IPv6 ilk sıradaysa IPv6 öncelikli kalır, IPv4 2. sırada yarışa katılır
+        let ordered_v6_first = order_connect_candidates(&[v6_a, v4_a, v4_b]);
+        assert_eq!(ordered_v6_first, vec![v6_a, v4_a, v4_b]);
+    }
+
+    #[tokio::test]
+    async fn b5_staggered_250ms_race_beats_blackhole_and_cancels_losers_without_leaks() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropTracker {
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let blackhole = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443);
+        let fast = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 443);
+        let loser_dropped = Arc::new(AtomicUsize::new(0));
+
+        let t0 = std::time::Instant::now();
+        let winner = connect_first_reachable_addrs_with(
+            &[blackhole, fast],
+            CONNECT_STAGGER_DELAY,
+            Duration::from_secs(3),
+            {
+                let dropped = Arc::clone(&loser_dropped);
+                move |addr| {
+                    let dropped = Arc::clone(&dropped);
+                    async move {
+                        if addr == blackhole {
+                            let _guard = DropTracker { dropped };
+                            // Kara delik: 3 sn asılı kalır -> ilk başarıda iptal edilip drop edilmeli!
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "blackhole",
+                            ))
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Ok(addr)
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(winner, Some(fast));
+        assert!(
+            elapsed >= Duration::from_millis(240) && elapsed < Duration::from_millis(600),
+            "expected ~260ms staggered failover (vs 3000ms sequential), got {elapsed:?}"
+        );
+        assert_eq!(
+            loser_dropped.load(Ordering::SeqCst),
+            1,
+            "blackhole loser task must be aborted and dropped immediately on first success"
+        );
+        eprintln!(
+            "[B5 measurement] blackhole+fast failover elapsed={:?} (vs old 5000ms sequential), losers_dropped={}",
+            elapsed,
+            loser_dropped.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn b5_fast_refusal_advances_immediately_and_real_loopback_connects() {
+        use tokio::net::TcpListener;
+
+        let listener_res = TcpListener::bind("127.0.0.1:0").await;
+        assert!(listener_res.is_ok());
+        let Ok(listener) = listener_res else { return };
+        let Ok(good_addr) = listener.local_addr() else {
+            return;
+        };
+
+        // Kapalı bir port (hemen ECONNREFUSED) + çalışan loopback portu
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await;
+        assert!(closed_listener.is_ok());
+        let closed_addr = closed_listener
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .unwrap_or(good_addr);
+
+        let t0 = std::time::Instant::now();
+        let stream = connect_first_reachable_addrs_with(
+            &[closed_addr, good_addr],
+            CONNECT_STAGGER_DELAY,
+            Duration::from_secs(2),
+            TcpStream::connect,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+
+        assert!(
+            stream.is_some(),
+            "should connect to healthy second loopback addr"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "immediate ECONNREFUSED should fail over without waiting full 250ms stagger, got {elapsed:?}"
+        );
     }
 }
