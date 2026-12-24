@@ -29,8 +29,20 @@ jobs:
             exit 1
           fi
 
+      - name: Verify rust-toolchain.toml pin matches release workflow
+        run: |
+          PINNED="$(awk -F'"' '/^channel = "/ { print $2; exit }' rust-toolchain.toml)"
+          if [[ "$PINNED" != "1.100.1" ]]; then
+            echo "ERROR: rust-toolchain.toml channel ($PINNED) != release pinned toolchain (1.100.1)" >&2
+            exit 1
+          fi
+
       - name: Install pinned Rust toolchain (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
