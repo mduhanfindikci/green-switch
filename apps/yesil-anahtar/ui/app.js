@@ -48,7 +48,9 @@ const I18N = {
     uninstallLoading: "Mac'teki Green Switch izleri taranıyor...",
     uninstallTitle: "Kalıntısız Tek Tıkla Kaldırma",
     uninstallDesc:
-      "Bu işlem çalışan kapıyı kapatır, ağ ayarlarınızı ilk haline döndürür ve aşağıda listelenen Green Switch'e ait tüm izleri siler. Mac'inizde hiçbir System Extension veya Kök Sertifika (Root CA) bırakılmaz.",
+      "Bu işlem çalışan kapıyı kapatır, ağ ayarlarınızı ilk haline döndürür ve aşağıda listelenen Green Switch'e ait tüm izleri siler. Sistem dosyaları (/Library/PrivilegedHelperTools) için yönetici izni, kullanıcı dosyaları ise doğrudan standart kullanıcı yetkisiyle temizlenir. Mac'inizde hiçbir System Extension veya Kök Sertifika (Root CA) bırakılmaz.",
+    ariaLanguage: "Dil seçimi",
+    ariaControls: "Kontroller",
     checkedPaths: "Denetlenen Yollar",
     existingUnit: "mevcut",
     exists: "Mevcut",
@@ -108,7 +110,9 @@ const I18N = {
     uninstallLoading: "Scanning Green Switch traces on this Mac...",
     uninstallTitle: "Zero-Residue One-Click Uninstall",
     uninstallDesc:
-      "This stops any active door, restores your network to its original state, and removes every Green Switch file listed below. Zero System Extensions and zero Root CAs are ever installed.",
+      "This stops any active door, restores your network to its original state, and removes every Green Switch file listed below. Administrator approval is used only for system helper files (/Library/PrivilegedHelperTools); your user folder is cleaned strictly without root privileges. Zero System Extensions and zero Root CAs are ever installed.",
+    ariaLanguage: "Language",
+    ariaControls: "Controls",
     checkedPaths: "Audited Paths",
     existingUnit: "found",
     exists: "Found",
@@ -146,8 +150,20 @@ const elUninstallContent = document.getElementById("uninstall-content");
 
 function showView(viewId) {
   document.querySelectorAll(".view").forEach((el) => {
-    el.classList.toggle("active", el.id === viewId);
+    const isActive = el.id === viewId;
+    el.classList.toggle("active", isActive);
+    el.setAttribute("aria-hidden", String(!isActive));
   });
+  const activeEl = document.getElementById(viewId);
+  if (activeEl) {
+    const focusTarget =
+      viewId === "view-main"
+        ? document.getElementById("master-btn")
+        : activeEl.querySelector("[data-back]");
+    if (focusTarget) {
+      focusTarget.focus();
+    }
+  }
 }
 
 function escapeHtml(str) {
@@ -175,8 +191,14 @@ function applyStaticLabels() {
   document.querySelectorAll("[data-back]").forEach((b) => {
     b.textContent = t("back");
   });
-  document.getElementById("lang-tr").classList.toggle("active", currentLang === "tr");
-  document.getElementById("lang-en").classList.toggle("active", currentLang === "en");
+  document.getElementById("lang-group").setAttribute("aria-label", t("ariaLanguage"));
+  document.getElementById("control-bar").setAttribute("aria-label", t("ariaControls"));
+  const trBtn = document.getElementById("lang-tr");
+  const enBtn = document.getElementById("lang-en");
+  trBtn.classList.toggle("active", currentLang === "tr");
+  enBtn.classList.toggle("active", currentLang === "en");
+  trBtn.setAttribute("aria-pressed", String(currentLang === "tr"));
+  enBtn.setAttribute("aria-pressed", String(currentLang === "en"));
 }
 
 function renderState(state) {
@@ -233,7 +255,7 @@ function renderDoors(doors) {
           <span class="door-subtitle">${escapeHtml(subtitle)}</span>
         </div>
         <label class="toggle" aria-label="${escapeHtml(title)}">
-          <input type="checkbox" class="door-enabled-toggle" data-door-id="${escapeHtml(door.id)}" ${door.enabled ? "checked" : ""} />
+          <input type="checkbox" role="switch" aria-checked="${door.enabled ? "true" : "false"}" class="door-enabled-toggle" data-door-id="${escapeHtml(door.id)}" ${door.enabled ? "checked" : ""} />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -601,6 +623,17 @@ document.querySelectorAll("[data-back]").forEach((btn) => {
       renderState(updated);
     } catch (_) {}
   });
+});
+
+document.addEventListener("keydown", async (event) => {
+  if (event.key === "Escape" && !document.getElementById("view-main").classList.contains("active")) {
+    event.preventDefault();
+    showView("view-main");
+    try {
+      const updated = await invoke("get_ui_state");
+      renderState(updated);
+    } catch (_) {}
+  }
 });
 
 listen("state-changed", (event) => {

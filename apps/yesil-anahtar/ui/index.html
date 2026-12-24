@@ -16,16 +16,16 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button id="lang-tr" class="lang-btn active" type="button" data-lang="tr">TR</button>
-          <button id="lang-en" class="lang-btn" type="button" data-lang="en">EN</button>
+        <div id="lang-group" class="lang-switch" role="group" aria-label="Dil seçimi">
+          <button id="lang-tr" class="lang-btn active" type="button" data-lang="tr" aria-pressed="true">TR</button>
+          <button id="lang-en" class="lang-btn" type="button" data-lang="en" aria-pressed="false">EN</button>
         </div>
         <button id="btn-quit" class="icon-btn" type="button">Çıkış</button>
       </div>
     </header>
 
     <!-- MAIN PANEL (Max 3 Layers, Compact & Balanced) -->
-    <main id="view-main" class="view active">
+    <main id="view-main" class="view active" aria-hidden="false">
       <!-- LAYER 1: Big Single Switch & Plain Status -->
       <section class="hero-card" aria-live="polite">
         <button id="master-btn" class="master-switch state-gray" type="button" aria-pressed="false">
@@ -54,7 +54,7 @@
       </section>
 
       <!-- LAYER 2: Simple Door Selector -->
-      <section class="doors-section" aria-label="Doors">
+      <section id="doors-section" class="doors-section" aria-labelledby="lbl-doors-title">
         <div class="section-header">
           <span id="lbl-doors-title" class="section-title">Kapılar</span>
           <span id="lbl-trust-pill" class="trust-pill">Sıfır VPN · Sıfır Kök Sertifika</span>
@@ -64,7 +64,7 @@
       </section>
 
       <!-- LAYER 3: Trust & Control Bar -->
-      <footer class="control-bar" aria-label="Controls">
+      <footer id="control-bar" class="control-bar" aria-label="Kontroller">
         <button id="btn-test" class="control-btn" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
@@ -92,7 +92,7 @@
     </main>
 
     <!-- SHEET: TEST CONNECTION -->
-    <section id="view-test" class="view sheet">
+    <section id="view-test" class="view sheet" aria-hidden="true" aria-labelledby="title-sheet-test">
       <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
         <h2 id="title-sheet-test">Bağlantı Testi</h2>
@@ -102,7 +102,7 @@
     </section>
 
     <!-- SHEET: WHAT CHANGED? -->
-    <section id="view-diff" class="view sheet">
+    <section id="view-diff" class="view sheet" aria-hidden="true" aria-labelledby="title-sheet-diff">
       <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
         <h2 id="title-sheet-diff">Neler Değişti?</h2>
@@ -112,7 +112,7 @@
     </section>
 
     <!-- SHEET: UNINSTALL -->
-    <section id="view-uninstall" class="view sheet">
+    <section id="view-uninstall" class="view sheet" aria-hidden="true" aria-labelledby="title-sheet-uninstall">
       <div class="sheet-header" data-tauri-drag-region="deep">
         <button class="back-btn" data-back type="button">← Geri</button>
         <h2 id="title-sheet-uninstall">Tamamen Kaldır</h2>
