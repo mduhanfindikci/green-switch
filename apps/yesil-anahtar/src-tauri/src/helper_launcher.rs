@@ -156,10 +156,6 @@ pub fn current_user_uid() -> Result<u32, String> {
         .map_err(|e| format!("UID çözümlenemedi: {e}"))
 }
 
-pub fn current_user_home() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
-}
-
 fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }

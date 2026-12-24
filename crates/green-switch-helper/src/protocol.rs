@@ -9,22 +9,18 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/com.greenswitch.app.helper.sock"
 pub const MAX_IPC_LINE_BYTES: usize = 65_536;
 
 /// Yetkisiz UI sürecinden minimal root yardımcısına gönderilebilecek sabit komutlar.
+///
+/// Güvenlik kuralı (A1): `UninstallAll` istemciden `user_home` veya `post_exit_wait_pid`
+/// kabul etmez; root yardımcı yalnızca sabit sistem yollarını temizler.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HelperRequest {
     Ping,
     GetStatus,
-    StartDoor {
-        door_id: String,
-    },
+    StartDoor { door_id: String },
     StopDoor,
     RestoreNetwork,
-    UninstallAll {
-        include_app_bundle: bool,
-        user_home: String,
-        #[serde(default)]
-        post_exit_wait_pid: Option<u32>,
-    },
+    UninstallAll { include_app_bundle: bool },
     ShutdownHelper,
 }
 
@@ -88,5 +84,15 @@ mod tests {
         };
         let enc_resp = serde_json::to_string(&resp);
         assert!(enc_resp.is_ok());
+    }
+
+    #[test]
+    fn uninstall_all_rejects_client_supplied_user_home_and_unknown_fields() {
+        let injected = r#"{"type":"uninstall_all","include_app_bundle":false,"user_home":"/Users/victim","post_exit_wait_pid":1234}"#;
+        let decoded: Result<HelperRequest, _> = serde_json::from_str(injected);
+        assert!(
+            decoded.is_err(),
+            "root helper must reject client-supplied user_home and post_exit_wait_pid"
+        );
     }
 }

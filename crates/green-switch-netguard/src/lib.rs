@@ -27,7 +27,7 @@ pub use snapshot::{NetworkBaselineSnapshot, capture_network_baseline};
 pub use transparency::{SystemDiffReport, compute_system_diff};
 pub use uninstall::{
     ArtifactKind, UninstallArtifact, UninstallEngine, UninstallExecutionReport, UninstallOptions,
-    UninstallPlan, UninstallRoots, ZeroResidueProof,
+    UninstallPlan, UninstallRoots, UninstallScope, ZeroResidueProof, validate_user_home_dir,
 };
 
 /// Green Switch primary reverse-DNS bundle identifier.

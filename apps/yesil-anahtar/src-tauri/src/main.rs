@@ -17,7 +17,7 @@ use green_switch_netguard::{
     UninstallExecutionReport, UninstallOptions, UninstallPlan, capture_network_baseline,
     compute_system_diff, lease::restore_network_to_baseline,
 };
-use helper_launcher::{current_user_home, ensure_helper_running};
+use helper_launcher::ensure_helper_running;
 use prefs::{load_preferences, save_preferences};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -855,7 +855,9 @@ async fn execute_uninstall(
 
     let helper_alive = state.helper.ping().await;
 
-    let result: Result<UninstallExecutionReport, String> =
+    // Adım 1 (Yetkili kapsam — A1): Gerekiyorsa root yardımcı YALNIZCA sabit sistem yollarını
+    // ve ağ ayarlarını temizler; kullanıcı dizinine asla root ile dokunulmaz.
+    let system_report: Option<UninstallExecutionReport> =
         if helper_alive || plan.needs_root_for_existing {
             if !helper_alive {
                 if let Err(err) = ensure_helper_running(&state.helper, &lang).await {
@@ -872,39 +874,86 @@ async fn execute_uninstall(
                 .helper
                 .send(&HelperRequest::UninstallAll {
                     include_app_bundle: include_app,
-                    user_home: current_user_home(),
-                    post_exit_wait_pid: Some(std::process::id()),
                 })
                 .await
             {
-                Ok(HelperResponse::Uninstalled { report }) => Ok(report),
+                Ok(HelperResponse::Uninstalled { report }) => Some(report),
                 Ok(HelperResponse::Error {
                     user_message_tr,
                     technical,
-                }) => Err(if is_en { technical } else { user_message_tr }),
-                Err(err) => Err(if is_en {
-                    format!("Helper communication error during uninstall: {err}")
-                } else {
-                    format!("Kaldırma sırasında yardımcı iletişim hatası: {err}")
-                }),
-                Ok(_) => Err(if is_en {
-                    "Unexpected response during uninstall.".to_string()
-                } else {
-                    "Kaldırma sırasında beklenmeyen yanıt alındı.".to_string()
-                }),
+                }) => {
+                    {
+                        let mut guard = state.lock_state();
+                        guard.busy_message = None;
+                        guard.visual_state = TrayVisualState::Gray;
+                    }
+                    emit_state_update(&app, &state).await;
+                    return Err(if is_en { technical } else { user_message_tr });
+                }
+                Err(err) => {
+                    {
+                        let mut guard = state.lock_state();
+                        guard.busy_message = None;
+                        guard.visual_state = TrayVisualState::Gray;
+                    }
+                    emit_state_update(&app, &state).await;
+                    return Err(if is_en {
+                        format!("Helper communication error during uninstall: {err}")
+                    } else {
+                        format!("Kaldırma sırasında yardımcı iletişim hatası: {err}")
+                    });
+                }
+                Ok(_) => {
+                    {
+                        let mut guard = state.lock_state();
+                        guard.busy_message = None;
+                        guard.visual_state = TrayVisualState::Gray;
+                    }
+                    emit_state_update(&app, &state).await;
+                    return Err(if is_en {
+                        "Unexpected response during uninstall.".to_string()
+                    } else {
+                        "Kaldırma sırasında beklenmeyen yanıt alındı.".to_string()
+                    });
+                }
             }
         } else {
-            tokio::task::spawn_blocking(move || {
-                let opts = UninstallOptions {
-                    dry_run: false,
-                    include_app_bundle: include_app,
-                    ..UninstallOptions::default()
-                };
-                UninstallEngine::execute(&opts).map_err(|e| e.user_message_tr())
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            None
         };
+
+    // Adım 2 (Yetkisiz kapsam — A1): Kullanıcı verileri HER ZAMAN yetkisiz UI sürecince temizlenir.
+    let result: Result<UninstallExecutionReport, String> = tokio::task::spawn_blocking(move || {
+        let user_opts = UninstallOptions::user_only(false).map_err(|e| e.user_message_tr())?;
+        let user_report = UninstallEngine::execute(&user_opts).map_err(|e| e.user_message_tr())?;
+
+        let mut removed_paths = Vec::new();
+        let mut skipped_permission_denied = Vec::new();
+        let mut daemon_bootout_attempted = false;
+
+        if let Some(sys_rep) = system_report {
+            daemon_bootout_attempted = sys_rep.daemon_bootout_attempted;
+            removed_paths.extend(sys_rep.removed_paths);
+            skipped_permission_denied.extend(sys_rep.skipped_permission_denied);
+        }
+        removed_paths.extend(user_report.removed_paths);
+        skipped_permission_denied.extend(user_report.skipped_permission_denied);
+
+        let full_proof = UninstallEngine::verify_zero_residue(&UninstallOptions {
+            dry_run: true,
+            include_app_bundle: include_app,
+            ..UninstallOptions::default()
+        });
+
+        Ok(UninstallExecutionReport {
+            dry_run: false,
+            daemon_bootout_attempted,
+            removed_paths,
+            skipped_permission_denied,
+            proof: full_proof,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     match result {
         Ok(report) => {
@@ -953,8 +1002,9 @@ async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
     Ok(())
 }
 
-/// Pure-Rust headless sweeper that runs AFTER `WKWebView` terminates so zero
+/// Pure-Rust unprivileged headless sweeper that runs AFTER `WKWebView` terminates so zero
 /// shutdown-recreated WebKit/Cache/Application Support folders remain on disk.
+/// Security boundary (A1): strictly runs `UninstallOptions::user_only(false)`.
 fn maybe_run_headless_post_exit_sweep() -> bool {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--post-exit-sweep") {
@@ -975,23 +1025,51 @@ fn maybe_run_headless_post_exit_sweep() -> bool {
         }
     }
     std::thread::sleep(Duration::from_millis(400));
-    let opts = UninstallOptions {
-        dry_run: false,
-        include_app_bundle: false,
-        ..UninstallOptions::default()
-    };
-    let _ = UninstallEngine::execute(&opts);
+    if let Ok(opts) = UninstallOptions::user_only(false) {
+        let _ = UninstallEngine::execute(&opts);
+    }
     true
 }
 
+fn spawn_headless_post_exit_sweep_with_exe(
+    exe: &std::path::Path,
+    ui_pid: u32,
+) -> Result<(), String> {
+    std::process::Command::new(exe)
+        .args(["--post-exit-sweep", &ui_pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("post-exit sweep spawn failed ({}): {err}", exe.display()))
+}
+
+fn run_post_exit_sweep_or_fallback(
+    exe: Option<&std::path::Path>,
+    ui_pid: u32,
+    fallback_user_opts: Option<UninstallOptions>,
+) -> Result<(), String> {
+    if let Some(path) = exe
+        && spawn_headless_post_exit_sweep_with_exe(path, ui_pid).is_ok()
+    {
+        return Ok(());
+    }
+    // Fallback: örneğin `.app` paketi az önce silindiği için `current_exe()` artık diskte yoksa,
+    // yetkisiz süreç içi kullanıcı temizliğini doğrudan yürütür.
+    let opts = match fallback_user_opts {
+        Some(o) => o,
+        None => UninstallOptions::user_only(false).map_err(|e| e.to_string())?,
+    };
+    UninstallEngine::execute(&opts)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn spawn_headless_post_exit_sweep(ui_pid: u32) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .args(["--post-exit-sweep", &ui_pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+    let exe = std::env::current_exe().ok();
+    if let Err(err) = run_post_exit_sweep_or_fallback(exe.as_deref(), ui_pid, None) {
+        eprintln!("Green Switch post-exit user cleanup warning: {err}");
     }
 }
 
@@ -1141,6 +1219,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use green_switch_netguard::{UninstallRoots, UninstallScope};
 
     #[tokio::test]
     async fn state_snapshot_is_non_blocking_and_resets_stale_non_auto_doors() {
@@ -1148,5 +1227,45 @@ mod tests {
         let snap = state.build_ui_snapshot().await;
         assert!(!snap.doors.is_empty());
         assert_eq!(snap.visual_state, TrayVisualState::Gray);
+    }
+
+    #[test]
+    fn post_exit_sweep_spawn_error_falls_back_cleanly_to_user_only_cleanup() {
+        let base = std::env::temp_dir().join(format!("gs_sweep_fallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sys_root = base.join("sys");
+        let user_home = base.join("home");
+        let roots = UninstallRoots::from_base_dirs(&sys_root, &user_home);
+
+        assert!(std::fs::create_dir_all(&roots.user_caches).is_ok());
+        assert!(std::fs::create_dir_all(&roots.system_app_support).is_ok());
+        assert!(std::fs::write(roots.user_caches.join("cache.db"), "x").is_ok());
+        assert!(std::fs::write(roots.system_app_support.join("keep.json"), "y").is_ok());
+
+        let missing_exe = base.join("deleted_bundle/GreenSwitch.app/Contents/MacOS/green-switch");
+        assert!(spawn_headless_post_exit_sweep_with_exe(&missing_exe, std::process::id()).is_err());
+
+        let fallback_opts = UninstallOptions {
+            dry_run: false,
+            include_app_bundle: false,
+            scope: UninstallScope::UserOnly,
+            paths: UninstallRoots::user_only_from_home(&user_home),
+        };
+        let res = run_post_exit_sweep_or_fallback(
+            Some(&missing_exe),
+            std::process::id(),
+            Some(fallback_opts),
+        );
+        assert!(res.is_ok(), "fallback user-only sweep should succeed");
+        assert!(
+            !roots.user_caches.exists(),
+            "user cache residue must be cleaned on sweep fallback"
+        );
+        assert!(
+            roots.system_app_support.exists(),
+            "user-only sweep fallback must NEVER touch system paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

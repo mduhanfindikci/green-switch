@@ -7,12 +7,11 @@ use green_switch_helper::protocol::{
     DEFAULT_SOCKET_PATH, HelperRequest, HelperResponse, MAX_IPC_LINE_BYTES,
 };
 use green_switch_netguard::{
-    AtomicSnapshotStore, UninstallEngine, UninstallOptions, UninstallRoots,
-    lease::restore_network_to_baseline,
+    AtomicSnapshotStore, UninstallEngine, UninstallOptions, lease::restore_network_to_baseline,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -42,8 +41,6 @@ struct HelperState {
     active_door_id: Option<String>,
     engine: Option<RunningEngine>,
     should_exit: bool,
-    /// Kaldırma sonrası WKWebView çıkışında yeniden oluşturulan önbellekleri süpürmek için bilgi.
-    post_exit_sweep: Option<(u32, UninstallOptions)>,
 }
 
 #[tokio::main]
@@ -73,7 +70,6 @@ async fn main() -> ExitCode {
         active_door_id: None,
         engine: None,
         should_exit: false,
-        post_exit_sweep: None,
     };
 
     let mut parent_check = tokio::time::interval(Duration::from_secs(2));
@@ -124,19 +120,6 @@ async fn main() -> ExitCode {
     // Garantili kapanış: aktif motor varsa durdur ve ağı ilk haline döndür
     if let Some(engine) = state.engine.take() {
         let _ = engine.stop().await;
-    }
-
-    // Kaldırma işlemi istendiyse, arayüz (WKWebView) tamamen kapandıktan sonra
-    // macOS WebKit'in kapanışta yeniden oluşturabileceği önbellek/destek klasörlerini son kez süpür!
-    if let Some((ui_pid, sweep_opts)) = state.post_exit_sweep.take() {
-        for _ in 0..240 {
-            if !is_process_alive(ui_pid) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let _ = UninstallEngine::execute(&sweep_opts);
     }
 
     ExitCode::SUCCESS
@@ -294,27 +277,15 @@ async fn process_request(request: HelperRequest, state: &mut HelperState) -> Hel
             }
         }
 
-        HelperRequest::UninstallAll {
-            include_app_bundle,
-            user_home,
-            post_exit_wait_pid,
-        } => {
+        HelperRequest::UninstallAll { include_app_bundle } => {
             state.active_door_id = None;
             if let Some(engine) = state.engine.take() {
                 let _ = engine.stop().await;
             }
 
-            let home_path = Path::new(&user_home);
-            let roots = UninstallRoots::from_base_dirs(Path::new("/"), home_path);
-            let opts = UninstallOptions {
-                dry_run: false,
-                include_app_bundle,
-                paths: roots,
-            };
-
-            if let Some(ui_pid) = post_exit_wait_pid {
-                state.post_exit_sweep = Some((ui_pid, opts.clone()));
-            }
+            // Güvenlik sınırı (A1): Root yardımcı YALNIZCA sabit sistem yollarını temizler;
+            // istemci kaynaklı user_home veya kullanıcı dizini özyinelemeli silmesi ASLA yapmaz.
+            let opts = UninstallOptions::system_only(false, include_app_bundle);
             state.should_exit = true;
             match UninstallEngine::execute(&opts) {
                 Ok(report) => HelperResponse::Uninstalled { report },
