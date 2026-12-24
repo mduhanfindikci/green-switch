@@ -67,14 +67,7 @@ pub fn configure_socket_permissions(socket_path: &Path, allowed_uid: u32) -> std
 }
 
 fn current_effective_uid() -> Option<u32> {
-    let out = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    Some(green_switch_netguard::current_effective_uid())
 }
 
 /// Sertleştirilmiş, test edilebilir Unix domain socket IPC sunucusu (A2).

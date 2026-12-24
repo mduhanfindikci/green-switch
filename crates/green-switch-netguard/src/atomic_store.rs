@@ -312,16 +312,7 @@ pub fn user_app_support_dir() -> PathBuf {
 
 #[cfg(unix)]
 pub fn is_effective_root() -> bool {
-    // `id -u` veya `geteuid` yerine env/fs tabanlı değil, tam güvenli bir kontrol:
-    // macOS'ta `darwin_scstore` veya `/usr/bin/id` yerine burada `std::process::Command` ile
-    // zero-unsafe euid kontrolü (çağrı yalnızca başlangıçta bir kez yapılır).
-    std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false)
+    crate::safe_fs::current_effective_uid() == 0
 }
 
 #[cfg(not(unix))]

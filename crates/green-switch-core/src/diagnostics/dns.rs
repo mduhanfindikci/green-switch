@@ -18,6 +18,9 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 const MAX_DOH_RESPONSE_BYTES: usize = 65_536;
+/// Birincil DoH sağlayıcısı yanıt vermezse (kara delik/kısıtlama) yedek sağlayıcıya
+/// paralel geçiş beklemesi (P2): 4.000 ms sıralı bekleme yerine ~350 ms failover.
+pub const DOH_STAGGER_DELAY: Duration = Duration::from_millis(350);
 
 /// Sistem DNS'ine hiç dokunmadan doğrudan IP üzerinden ulaşılan referans DoH uç noktaları.
 #[derive(Debug, Clone, Copy)]
@@ -176,36 +179,138 @@ pub async fn query_plain_udp53_ipv4(domain: &str, max_wait: Duration) -> SingleD
     }
 }
 
-/// Sistem DNS'ini kullanmadan doğrudan IP üzerinden RFC 8484 DoH sorgusu yapar.
+/// Kademeli (staggered) DoH yarış motoru (P2):
+/// - İlk sağlayıcı (Cloudflare 1.1.1.1) `t = 0`'da başlar; sağlıklı hatta tek sorguyla kazanır.
+/// - İlk sağlayıcı hızlı hata verirse sıradaki hemen başlar; asılı kalırsa `stagger` (350 ms)
+///   sonra sıradaki sağlayıcı paralel başlar.
+/// - İlk geçerli yanıtta `JoinSet::abort_all()` + drain ile kaybeden görevler anında iptal edilir.
+async fn race_doh_endpoints_with<F, Fut>(
+    endpoints: &[DohEndpoint],
+    stagger: Duration,
+    query_fn: F,
+) -> (SingleDnsQueryResult, Option<String>)
+where
+    F: Fn(DohEndpoint) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = SingleDnsQueryResult> + Send + 'static,
+{
+    let mut last_error = String::from("Tüm DoH sağlayıcıları başarısız oldu");
+    if endpoints.is_empty() {
+        return (
+            SingleDnsQueryResult {
+                resolver_label: "Şifreli DoH".to_string(),
+                ok: false,
+                ipv4_addresses: Vec::new(),
+                rcode: None,
+                rtt_ms: None,
+                error: Some(last_error),
+            },
+            None,
+        );
+    }
+
+    let mut in_flight: tokio::task::JoinSet<(DohEndpoint, SingleDnsQueryResult)> =
+        tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+
+    let spawn_ep = |idx: usize,
+                    set: &mut tokio::task::JoinSet<(DohEndpoint, SingleDnsQueryResult)>,
+                    eps: &[DohEndpoint],
+                    qfn: &F| {
+        let ep = eps[idx];
+        let f = qfn.clone();
+        set.spawn(async move { (ep, f(ep).await) });
+    };
+
+    spawn_ep(next_idx, &mut in_flight, endpoints, &query_fn);
+    next_idx += 1;
+
+    let mut winner: Option<(SingleDnsQueryResult, String)> = None;
+
+    while !in_flight.is_empty() {
+        if next_idx < endpoints.len() {
+            tokio::select! {
+                biased;
+                joined = in_flight.join_next() => {
+                    match joined {
+                        Some(Ok((ep, res))) => {
+                            if res.ok && !res.ipv4_addresses.is_empty() {
+                                winner = Some((res, ep.label.to_string()));
+                                break;
+                            }
+                            if let Some(err) = &res.error {
+                                last_error = format!("{}: {err}", ep.label);
+                            }
+                            if in_flight.is_empty() && next_idx < endpoints.len() {
+                                spawn_ep(next_idx, &mut in_flight, endpoints, &query_fn);
+                                next_idx += 1;
+                            }
+                        }
+                        Some(Err(_)) => {
+                            if in_flight.is_empty() && next_idx < endpoints.len() {
+                                spawn_ep(next_idx, &mut in_flight, endpoints, &query_fn);
+                                next_idx += 1;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(stagger) => {
+                    spawn_ep(next_idx, &mut in_flight, endpoints, &query_fn);
+                    next_idx += 1;
+                }
+            }
+        } else {
+            match in_flight.join_next().await {
+                Some(Ok((ep, res))) => {
+                    if res.ok && !res.ipv4_addresses.is_empty() {
+                        winner = Some((res, ep.label.to_string()));
+                        break;
+                    }
+                    if let Some(err) = &res.error {
+                        last_error = format!("{}: {err}", ep.label);
+                    }
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+    }
+
+    in_flight.abort_all();
+    while let Some(res) = in_flight.join_next().await {
+        drop(res);
+    }
+
+    if let Some((res, label)) = winner {
+        (res, Some(label))
+    } else {
+        (
+            SingleDnsQueryResult {
+                resolver_label: "Şifreli DoH".to_string(),
+                ok: false,
+                ipv4_addresses: Vec::new(),
+                rcode: None,
+                rtt_ms: None,
+                error: Some(last_error),
+            },
+            None,
+        )
+    }
+}
+
+/// Sistem DNS'ini kullanmadan doğrudan IP üzerinden kademeli RFC 8484 DoH sorgusu yapar.
 pub async fn query_doh_ipv4_direct(
     domain: &str,
     tls_config: Arc<ClientConfig>,
     max_wait: Duration,
 ) -> (SingleDnsQueryResult, Option<String>) {
-    let mut last_error = String::from("Tüm DoH sağlayıcıları başarısız oldu");
-
-    for endpoint in DOH_ENDPOINTS {
-        let res =
-            query_single_doh_endpoint(domain, *endpoint, Arc::clone(&tls_config), max_wait).await;
-        if res.ok && !res.ipv4_addresses.is_empty() {
-            return (res, Some(endpoint.label.to_string()));
-        }
-        if let Some(err) = &res.error {
-            last_error = format!("{}: {err}", endpoint.label);
-        }
-    }
-
-    (
-        SingleDnsQueryResult {
-            resolver_label: "Şifreli DoH".to_string(),
-            ok: false,
-            ipv4_addresses: Vec::new(),
-            rcode: None,
-            rtt_ms: None,
-            error: Some(last_error),
-        },
-        None,
-    )
+    let domain_owned = domain.to_string();
+    race_doh_endpoints_with(DOH_ENDPOINTS, DOH_STAGGER_DELAY, move |endpoint| {
+        let dom = domain_owned.clone();
+        let tls = Arc::clone(&tls_config);
+        async move { query_single_doh_endpoint(&dom, endpoint, tls, max_wait).await }
+    })
+    .await
 }
 
 async fn query_single_doh_endpoint(
@@ -757,5 +862,97 @@ mod tests {
             Ipv4Addr::new(162, 159, 138, 232),
         ]);
         assert_eq!(filtered, vec![Ipv4Addr::new(162, 159, 138, 232)]);
+    }
+
+    #[tokio::test]
+    async fn p2_staggered_doh_race_beats_blackhole_primary_and_cancels_losers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Sağlıklı birincil (1.1.1.1): 15 ms'de kazanır, yedeklere HİÇ istek göndermez!
+        let calls_healthy = Arc::new(AtomicUsize::new(0));
+        let (res_ok, label_ok) = race_doh_endpoints_with(DOH_ENDPOINTS, DOH_STAGGER_DELAY, {
+            let calls = Arc::clone(&calls_healthy);
+            move |ep| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    SingleDnsQueryResult {
+                        resolver_label: ep.label.to_string(),
+                        ok: true,
+                        ipv4_addresses: vec![Ipv4Addr::new(162, 159, 138, 232)],
+                        rcode: Some("NOERROR".to_string()),
+                        rtt_ms: Some(15),
+                        error: None,
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(res_ok.ok);
+        assert_eq!(label_ok.as_deref(), Some("Cloudflare DoH (1.1.1.1)"));
+        assert_eq!(
+            calls_healthy.load(Ordering::SeqCst),
+            1,
+            "healthy primary must win alone with 0 fallback requests"
+        );
+
+        // 2. Kara delik birincil (4000 ms) + sağlıklı Quad9 (15 ms): ~365 ms'de failover ve 0 sızıntı!
+        let loser_dropped = Arc::new(AtomicUsize::new(0));
+        let t0 = Instant::now();
+        let (res_failover, label_failover) =
+            race_doh_endpoints_with(DOH_ENDPOINTS, DOH_STAGGER_DELAY, {
+                let dropped = Arc::clone(&loser_dropped);
+                move |ep| {
+                    let dropped = Arc::clone(&dropped);
+                    async move {
+                        if ep.ip == Ipv4Addr::new(1, 1, 1, 1) {
+                            let _guard = DropCounter(dropped);
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                            SingleDnsQueryResult {
+                                resolver_label: ep.label.to_string(),
+                                ok: false,
+                                ipv4_addresses: Vec::new(),
+                                rcode: Some("TIMEOUT".to_string()),
+                                rtt_ms: None,
+                                error: Some("timeout".to_string()),
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            SingleDnsQueryResult {
+                                resolver_label: ep.label.to_string(),
+                                ok: true,
+                                ipv4_addresses: vec![Ipv4Addr::new(162, 159, 138, 232)],
+                                rcode: Some("NOERROR".to_string()),
+                                rtt_ms: Some(15),
+                                error: None,
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(res_failover.ok);
+        assert_eq!(label_failover.as_deref(), Some("Quad9 DoH (9.9.9.9)"));
+        assert!(
+            elapsed >= Duration::from_millis(330) && elapsed < Duration::from_millis(700),
+            "expected ~365ms staggered DoH failover (vs 4000ms sequential), got {elapsed:?}"
+        );
+        assert_eq!(
+            loser_dropped.load(Ordering::SeqCst),
+            1,
+            "blackhole primary DoH task must be aborted and dropped on failover"
+        );
+        eprintln!(
+            "[P2 measurement] DoH blackhole primary failover={elapsed:?} (vs old 4000ms sequential), loser_dropped=1"
+        );
     }
 }

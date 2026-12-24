@@ -11,7 +11,7 @@ use green_switch_netguard::{
     AtomicSnapshotStore, UninstallEngine, UninstallOptions, lease::restore_network_to_baseline,
 };
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -264,9 +264,5 @@ async fn process_request(
 }
 
 fn is_process_alive(pid: u32) -> bool {
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    green_switch_netguard::is_process_alive(pid)
 }

@@ -182,12 +182,7 @@ pub fn validate_user_home_dir_for_uid(
 
 #[cfg(unix)]
 fn current_effective_uid() -> Option<u32> {
-    // Mevcut sürecin etkin UID'si (`id -u` — `unsafe` kullanmadan).
-    let out = Command::new("/usr/bin/id").arg("-u").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    Some(crate::safe_fs::current_effective_uid())
 }
 
 /// Yeşil Anahtar'ın macOS üzerinde dokunabileceği tüm sabit kök yollar.

@@ -185,6 +185,34 @@ fn unlinkat_checked(parent_fd: &OwnedFd, name: &CStr, flags: libc::c_int) -> io:
     Ok(true)
 }
 
+/// Mevcut sürecin etkin Unix kullanıcı kimliğini (`geteuid`) alt süreç başlatmadan döner (P5).
+pub fn current_effective_uid() -> u32 {
+    // SAFETY: POSIX `geteuid()` hiçbir önkoşula sahip değildir ve asla başarısız olmaz.
+    unsafe { libc::geteuid() }
+}
+
+/// Verilen pozitif PID'e sahip sürecin hâlâ hayatta olup olmadığını alt süreç (`/bin/kill`)
+/// başlatmadan doğrudan `kill(pid, 0)` sistem çağrısıyla kontrol eder (P5).
+///
+/// Güvenlik kuralı: `pid == 0` veya `pid > i32::MAX` değerleri kesinlikle reddedilir
+/// (süreç grubuna veya `-1`'e yanlışlıkla sinyal gönderilmesi imkânsızdır).
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `raw_pid > 0` doğrulanmıştır ve sinyal `0` hiçbir sinyal teslim etmeden yalnızca
+    // sürecin varlığını denetler.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
 /// Walks every component from `anchor` to `target` using `openat(..., O_NOFOLLOW | O_DIRECTORY)`
 /// and safely removes the leaf entry (or bottom-up directory tree) without following any symlink.
 ///
@@ -593,5 +621,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p5_process_alive_and_euid_syscalls_work_without_fork_and_reject_zero_pid() {
+        assert!(!is_process_alive(0), "PID 0 must always return false");
+        assert!(
+            !is_process_alive(u32::MAX),
+            "out-of-range PID must always return false"
+        );
+        let my_pid = std::process::id();
+        assert!(is_process_alive(my_pid), "current process must be alive");
+
+        // Doğrudan syscall vs /usr/bin/id uyumu + 10.000 çağrı gecikme ölçümü
+        let euid = current_effective_uid();
+        let id_out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        assert_eq!(Some(euid), id_out);
+
+        let t0 = std::time::Instant::now();
+        let mut alive_hits = 0usize;
+        for _ in 0..10_000 {
+            if is_process_alive(my_pid) {
+                alive_hits += 1;
+            }
+        }
+        let dur = t0.elapsed();
+        assert_eq!(alive_hits, 10_000);
+        eprintln!(
+            "[P5 measurement] 10,000x direct kill(pid,0)={dur:?} (0 fork+exec vs old 30/min /bin/kill spawns)"
+        );
     }
 }

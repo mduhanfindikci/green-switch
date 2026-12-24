@@ -31,6 +31,13 @@ pub const TCP_TX_BUFFER_SIZE: usize = 262_144;
 /// `pending_downlink` (1 MiB/bağlantı) dahil mutlak teorik tavan 336 MiB'dır.
 pub const MAX_CONCURRENT_TCP_CONNS: usize = 256;
 const UTUN_RX_BATCH_SIZE: usize = 32;
+/// Tek döngüde işlenecek azami TCP indirme olayı (P1): büyük CDN indirmesinde gerçek zamanlı
+/// ses/ekran paylaşımı UDP paketlerinin açlık (starvation) yaşamasını önler.
+const MAX_DOWNLINK_DRAIN_PER_TICK: usize = 64;
+/// Tek döngüde `utun`'a yazılacak azami UDP medya paketi (P1).
+const MAX_UDP_REPLY_DRAIN_PER_TICK: usize = 64;
+/// `smoltcp` zamanlayıcı tabanı (200 µs — meşgul döngü olmadan düşük gecikme).
+const SMOLTCP_MIN_POLL_DELAY_MICROS: u64 = 200;
 /// Yarı açık (Listen/SynReceived) kalan soketler için temizleme süresi.
 const HALF_OPEN_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const IN_TUNNEL_DNS_IP: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
@@ -255,10 +262,13 @@ pub async fn run_utun_tunnel(
 
     let (downlink_tx, mut downlink_rx) = mpsc::channel::<DownlinkEvent>(512);
     let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<Vec<u8>>(512);
+    // Split-DNS yanıtları ayrı ve güvenilir kanalda taşınır; yoğun ses/ekran paylaşımı
+    // UDP akışı sırasında bile DNS yanıtı asla düşmez (P1).
+    let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel::<Vec<u8>>(128);
 
     let mut udp_bridge = UdpNatBridge::new(
         Arc::clone(&fake_ip_table),
-        udp_reply_tx.clone(),
+        udp_reply_tx,
         Arc::clone(&counters.udp_datagrams_relayed),
         Arc::clone(&counters.bytes_uplink),
         Arc::clone(&counters.bytes_downlink),
@@ -275,13 +285,16 @@ pub async fn run_utun_tunnel(
 
     loop {
         while dns_tasks.try_join_next().is_some() {}
-        let now = smol_now(started_at);
-        let poll_delay = iface.poll_delay(now, &sockets);
+        let poll_delay = if bridges.is_empty() {
+            None
+        } else {
+            iface.poll_delay(smol_now(started_at), &sockets)
+        };
 
         let timer_fut = async {
             match poll_delay {
                 Some(d) => {
-                    let micros = d.total_micros().max(1_000);
+                    let micros = d.total_micros().max(SMOLTCP_MIN_POLL_DELAY_MICROS);
                     tokio::time::sleep(Duration::from_micros(micros)).await;
                 }
                 None => {
@@ -291,11 +304,32 @@ pub async fn run_utun_tunnel(
         };
 
         rx_batch.clear();
+        let mut tcp_dirty = false;
 
+        // Öncelik sırası (P1): Kapatma -> Split-DNS yanıtı -> Gerçek zamanlı ses/video UDP ->
+        // `utun` giriş paketi -> Toplu TCP indirme -> `smoltcp` zamanlayıcısı -> Temizlik.
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            Some(dns_pkt) = dns_reply_rx.recv() => {
+                let _ = utun_io.write_ipv4_packet(&dns_pkt).await;
+                while let Ok(more_dns) = dns_reply_rx.try_recv() {
+                    let _ = utun_io.write_ipv4_packet(&more_dns).await;
+                }
+            }
+            Some(udp_reply_pkt) = udp_reply_rx.recv() => {
+                let _ = utun_io.write_ipv4_packet(&udp_reply_pkt).await;
+                for _ in 1..MAX_UDP_REPLY_DRAIN_PER_TICK {
+                    match udp_reply_rx.try_recv() {
+                        Ok(more_pkt) => {
+                            let _ = utun_io.write_ipv4_packet(&more_pkt).await;
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
             read_res = utun_io.read_ipv4_batch(&mut rx_batch, UTUN_RX_BATCH_SIZE) => {
@@ -320,6 +354,7 @@ pub async fn run_utun_tunnel(
                                 &mut tuple_index,
                             );
                             device.rx_queue.push_back(pkt);
+                            tcp_dirty = true;
                         }
                         // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> sıfır-kopya NAT (B6)
                         17 => {
@@ -334,7 +369,7 @@ pub async fn run_utun_tunnel(
                                         let src_ip = parsed.src_ip;
                                         let src_port = parsed.src_port;
                                         let ctx = Arc::clone(&dns_ctx);
-                                        let reply_tx = udp_reply_tx.clone();
+                                        let reply_tx = dns_reply_tx.clone();
                                         dns_tasks.spawn(async move {
                                             let _permit = permit;
                                             if let Some(dns_reply) =
@@ -362,39 +397,42 @@ pub async fn run_utun_tunnel(
             }
             Some(dl_event) = downlink_rx.recv() => {
                 apply_downlink_event(dl_event, &mut sockets, &mut bridges);
-                // Kanalda bekleyen diğer indirme olaylarını da tek seferde topla
-                while let Ok(ev) = downlink_rx.try_recv() {
-                    apply_downlink_event(ev, &mut sockets, &mut bridges);
+                tcp_dirty = true;
+                // Sınırlı toplu toplama: yoğun indirmede ses UDP paketlerinin araya girmesine izin ver (P1).
+                for _ in 1..MAX_DOWNLINK_DRAIN_PER_TICK {
+                    match downlink_rx.try_recv() {
+                        Ok(ev) => apply_downlink_event(ev, &mut sockets, &mut bridges),
+                        Err(_) => break,
+                    }
                 }
             }
-            Some(udp_reply_pkt) = udp_reply_rx.recv() => {
-                let _ = utun_io.write_ipv4_packet(&udp_reply_pkt).await;
-                while let Ok(more_pkt) = udp_reply_rx.try_recv() {
-                    let _ = utun_io.write_ipv4_packet(&more_pkt).await;
-                }
+            _ = timer_fut => {
+                tcp_dirty = true;
             }
-            _ = timer_fut => {}
             _ = cleanup_tick.tick() => {
                 udp_bridge.reap_idle_flows();
                 reap_stale_half_open_tcp(&mut sockets, &mut bridges, &mut tuple_index, &counters);
             }
         }
 
-        // `smoltcp` durum makinesini çalıştır, soket <-> dış TCP pompasını çevir ve TX paketlerini `utun`'a yaz
-        let poll_time = smol_now(started_at);
-        iface.poll(poll_time, &mut device, &mut sockets);
-        pump_tcp_bridges(
-            &mut sockets,
-            &mut bridges,
-            &mut tuple_index,
-            &counters,
-            &mut scratch_handles,
-            &mut scratch_to_remove,
-        );
-        iface.poll(smol_now(started_at), &mut device, &mut sockets);
+        // Yalnızca TCP olayı veya zamanlayıcı tetiklendiyse `smoltcp` durum makinesini çalıştır (P1):
+        // saf UDP ses/ekran paylaşımı paketlerinde gereksiz çift `iface.poll` yükü sıfırlanır.
+        if tcp_dirty {
+            let poll_time = smol_now(started_at);
+            iface.poll(poll_time, &mut device, &mut sockets);
+            pump_tcp_bridges(
+                &mut sockets,
+                &mut bridges,
+                &mut tuple_index,
+                &counters,
+                &mut scratch_handles,
+                &mut scratch_to_remove,
+            );
+            iface.poll(smol_now(started_at), &mut device, &mut sockets);
 
-        while let Some(tx_pkt) = device.tx_queue.pop_front() {
-            let _ = utun_io.write_ipv4_packet(&tx_pkt).await;
+            while let Some(tx_pkt) = device.tx_queue.pop_front() {
+                let _ = utun_io.write_ipv4_packet(&tx_pkt).await;
+            }
         }
     }
 
@@ -438,6 +476,9 @@ fn maybe_prepare_tcp_listener(
     let tx_buf = TcpSocketBuffer::new(vec![0_u8; TCP_TX_BUFFER_SIZE]);
     let mut sock = TcpSocket::new(rx_buf, tx_buf);
     sock.set_nagle_enabled(false);
+    // Yerel `utun` üzerinde 10 ms varsayılan Delayed-ACK gecikmesini kapat (P1):
+    // Discord mesaj/Gateway etkileşimlerinde gereksiz +10 ms ek gecikmeyi ortadan kaldırır.
+    sock.set_ack_delay(None);
     sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
     let listen_ep = IpListenEndpoint {
@@ -865,6 +906,31 @@ mod tests {
             (total_smoltcp_buf_bytes + total_downlink_bytes) / 1024,
             max_fixed_smoltcp_bytes / (1024 * 1024),
             max_worst_case_combined_bytes / (1024 * 1024),
+        );
+    }
+
+    #[test]
+    fn p1_smoltcp_ack_delay_disabled_eliminates_10ms_local_utun_delay() {
+        // Varsayılan smoltcp soketinde ACK gecikmesi 10 ms'dir; yerel utun üzerinde
+        // `set_ack_delay(None)` bu yapay gecikmeyi 0 ms'ye indirir.
+        let mut default_sock = TcpSocket::new(
+            TcpSocketBuffer::new(vec![0_u8; TCP_RX_BUFFER_SIZE]),
+            TcpSocketBuffer::new(vec![0_u8; TCP_TX_BUFFER_SIZE]),
+        );
+        let default_ack_delay = default_sock.ack_delay();
+        assert_eq!(
+            default_ack_delay,
+            Some(smoltcp::time::Duration::from_millis(10)),
+            "smoltcp default ack_delay should be 10 ms"
+        );
+
+        default_sock.set_nagle_enabled(false);
+        default_sock.set_ack_delay(None);
+        assert!(!default_sock.nagle_enabled());
+        assert_eq!(default_sock.ack_delay(), None);
+        eprintln!(
+            "[P1 measurement] local utun smoltcp ack_delay: {:?} -> None (-10 ms interactive ACK floor)",
+            default_ack_delay
         );
     }
 }

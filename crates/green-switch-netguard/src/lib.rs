@@ -25,6 +25,8 @@ pub mod darwin_utun;
 pub use atomic_store::{AtomicBackupEnvelope, AtomicSnapshotStore, sha256_file_nofollow};
 pub use error::NetGuardError;
 pub use lease::{EphemeralNetworkLease, LeaseConfig, LeaseStatus, RestoreReport};
+#[cfg(unix)]
+pub use safe_fs::{current_effective_uid, is_process_alive};
 pub use snapshot::{NetworkBaselineSnapshot, capture_network_baseline};
 pub use transparency::{SystemDiffReport, compute_system_diff};
 pub use uninstall::{

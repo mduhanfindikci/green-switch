@@ -1070,12 +1070,7 @@ fn maybe_run_headless_post_exit_sweep() -> bool {
     let wait_pid = args.next().and_then(|s| s.parse::<u32>().ok());
     if let Some(pid) = wait_pid {
         for _ in 0..40 {
-            let alive = std::process::Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !alive {
+            if !green_switch_netguard::is_process_alive(pid) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(150));

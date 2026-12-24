@@ -608,14 +608,7 @@ fn run_privileged_shell_via_macos_auth(
 }
 
 pub fn current_user_uid() -> Result<u32, String> {
-    let out = Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("Kullanıcı kimliği okunamadı: {e}"))?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    s.trim()
-        .parse::<u32>()
-        .map_err(|e| format!("UID çözümlenemedi: {e}"))
+    Ok(green_switch_netguard::current_effective_uid())
 }
 
 fn shell_single_quote(input: &str) -> String {
