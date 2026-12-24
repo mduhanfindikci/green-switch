@@ -36,7 +36,7 @@ impl NetGuardError {
     pub fn user_message_tr(&self) -> String {
         match self {
             Self::UnsupportedPlatform => {
-                "Yeşil Anahtar yalnızca macOS için tasarlanmıştır.".to_string()
+                "Green Switch yalnızca macOS için tasarlanmıştır.".to_string()
             }
             Self::PrivilegeRequired(_) => {
                 "Sanal kapı arayüzünü oluşturmak için tek seferlik macOS yönetici izni gerekiyor. İzin verilmezse hiçbir ağ ayarına dokunulmaz."
@@ -51,7 +51,7 @@ impl NetGuardError {
                     .to_string()
             }
             Self::UnsafeUninstallPath(_) => {
-                "Güvenlik koruması, Yeşil Anahtar'a ait olmayan bir dosyanın silinmesini engelledi."
+                "Güvenlik koruması, Green Switch'e ait olmayan bir dosyanın silinmesini engelledi."
                     .to_string()
             }
             Self::Io(_) => {

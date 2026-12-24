@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Yeşil Anahtar — Aşama 3 Ağ Koruma, Geri Yükleme ve Kalıntısız Kaldırma Test Aracı
+/// Green Switch — Ağ Koruma, Geri Yükleme ve Kalıntısız Kaldırma Aracı
 #[derive(Debug, Parser)]
 #[command(name = "green-switch-guard", version, about)]
 struct Cli {
@@ -70,7 +70,7 @@ enum Commands {
         include_app: bool,
     },
 
-    /// Sistemde Yeşil Anahtar'a ait 0 kalıntı olduğunu kanıtlar (ZeroResidueProof)
+    /// Sistemde Green Switch'e ait 0 kalıntı olduğunu kanıtlar (ZeroResidueProof)
     VerifyZeroResidue {
         #[arg(long)]
         include_app: bool,
@@ -134,7 +134,7 @@ fn cmd_snapshot(backup_path: &std::path::Path, save: bool, as_json: bool) -> Exi
         print_json(&snap)
     } else {
         println!("================================================================");
-        println!("  YEŞİL ANAHTAR — AĞ TEMEL ANLIK GÖRÜNTÜSÜ (Aşama 3)");
+        println!("  GREEN SWITCH — AĞ TEMEL ANLIK GÖRÜNTÜSÜ");
         println!("================================================================");
         println!(
             "Birincil Arayüz         : {}",
@@ -155,7 +155,7 @@ fn cmd_snapshot(backup_path: &std::path::Path, save: bool, as_json: bool) -> Exi
             snap.existing_utun_interfaces
         );
         println!(
-            "Yeşil Anahtar SC-DNS    : {}",
+            "Green Switch SC-DNS     : {}",
             if snap.green_switch_sc_dns_present {
                 "AKTİF"
             } else {

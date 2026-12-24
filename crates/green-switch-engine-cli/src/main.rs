@@ -7,7 +7,7 @@ use green_switch_engine::{EngineConfig, RunningEngine};
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Yeşil Anahtar — Aşama 4 Çekirdek Yönlendirme Motoru (MVP Kapısı: Discord)
+/// Green Switch — Çekirdek Yönlendirme Motoru (MVP Kapısı: Discord)
 ///
 /// Yalnızca seçili kapının (Discord) trafiğini yerel olarak açar; sıfır Root CA, sıfır MITM,
 /// sıfır üçüncü parti sunucu. Diğer tüm siteler/oyunlar doğrudan Wi-Fi/Ethernet üzerinden akar.
@@ -67,7 +67,7 @@ async fn main() -> ExitCode {
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     println!("================================================================");
-    println!("  YEŞİL ANAHTAR — ÇEKİRDEK YÖNLENDİRME MOTORU AKTİF (Aşama 4)");
+    println!("  GREEN SWITCH — ÇEKİRDEK YÖNLENDİRME MOTORU AKTİF");
     println!("================================================================");
     if let Ok(status) = engine.inspect_lease_status() {
         println!("Kapı Profili            : {}", cli.door);

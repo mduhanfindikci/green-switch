@@ -8,7 +8,7 @@ use green_switch_core::diagnostics::{
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-/// Yeşil Anahtar — Salt Okunur Ağ Teşhis Aracı (Aşama 2)
+/// Green Switch — Salt Okunur Ağ Teşhis Aracı (Aşama 2)
 ///
 /// Sisteme tek bir ayar bile yazmaz, yönetici (sudo) yetkisi istemez ve diske log bırakmaz.
 #[derive(Debug, Parser)]
@@ -80,7 +80,7 @@ async fn main() -> ExitCode {
 
 fn print_human_report(report: &DiagnosticReport, show_trace: bool) {
     println!("================================================================");
-    println!("  YEŞİL ANAHTAR — SALT OKUNUR TEŞHİS RAPORU (Aşama 2)");
+    println!("  GREEN SWITCH — SALT OKUNUR TEŞHİS RAPORU");
     println!("================================================================");
     println!(
         "Kapı Profili       : {} ({})",

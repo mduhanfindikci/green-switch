@@ -39,7 +39,7 @@ impl EngineError {
                     .to_string()
             }
             Self::UnsupportedPlatform => {
-                "Yeşil Anahtar yalnızca macOS için tasarlanmıştır.".to_string()
+                "Green Switch yalnızca macOS için tasarlanmıştır.".to_string()
             }
         }
     }
