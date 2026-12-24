@@ -10,18 +10,18 @@ use tokio::sync::mpsc;
 const UDP_NAT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_UDP_NAT_SESSIONS: usize = 256;
 
-/// Ayrıştırılmış IPv4 + UDP paketi.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedIpv4Udp {
+/// Sıfır-kopya ayrıştırılmış IPv4 + UDP paketi (B6 sıcak yol optimizasyonu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedIpv4UdpRef<'a> {
     pub src_ip: Ipv4Addr,
     pub src_port: u16,
     pub dst_ip: Ipv4Addr,
     pub dst_port: u16,
-    pub payload: Vec<u8>,
+    pub payload: &'a [u8],
 }
 
-/// Ham bir IPv4 paketinden UDP başlığı ve yükünü çıkarır.
-pub fn parse_ipv4_udp(packet: &[u8]) -> Option<ParsedIpv4Udp> {
+/// Ham bir IPv4 paketinden UDP başlığı ve yükünü heap tahsisi ve kopya olmadan çıkarır (B6).
+pub fn parse_ipv4_udp_ref(packet: &[u8]) -> Option<ParsedIpv4UdpRef<'_>> {
     if packet.len() < 28 {
         return None;
     }
@@ -49,12 +49,34 @@ pub fn parse_ipv4_udp(packet: &[u8]) -> Option<ParsedIpv4Udp> {
         return None;
     }
 
-    Some(ParsedIpv4Udp {
+    Some(ParsedIpv4UdpRef {
         src_ip,
         src_port,
         dst_ip,
         dst_port,
-        payload: udp[8..udp_len].to_vec(),
+        payload: &udp[8..udp_len],
+    })
+}
+
+/// Ayrıştırılmış IPv4 + UDP paketi (sahipli).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIpv4Udp {
+    pub src_ip: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_ip: Ipv4Addr,
+    pub dst_port: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Ham bir IPv4 paketinden UDP başlığı ve yükünü çıkarır.
+pub fn parse_ipv4_udp(packet: &[u8]) -> Option<ParsedIpv4Udp> {
+    let r = parse_ipv4_udp_ref(packet)?;
+    Some(ParsedIpv4Udp {
+        src_ip: r.src_ip,
+        src_port: r.src_port,
+        dst_ip: r.dst_ip,
+        dst_port: r.dst_port,
+        payload: r.payload.to_vec(),
     })
 }
 
@@ -182,12 +204,16 @@ impl UdpNatBridge {
         }
     }
 
-    /// `utun`'dan gelen tek bir IPv4 UDP paketini gerçek hedefe iletir.
+    /// `utun`'dan gelen tek bir IPv4 UDP paketini sıfır-kopya ayrıştırarak gerçek hedefe iletir.
     pub async fn handle_uplink_packet(&mut self, packet: &[u8]) {
-        let Some(parsed) = parse_ipv4_udp(packet) else {
+        let Some(parsed) = parse_ipv4_udp_ref(packet) else {
             return;
         };
+        self.handle_uplink_parsed(parsed).await;
+    }
 
+    /// Önceden sıfır-kopya ayrıştırılmış UDP paketini ikinci kez parse etmeden iletir (B6).
+    pub async fn handle_uplink_parsed(&mut self, parsed: ParsedIpv4UdpRef<'_>) {
         // 198.18.0.1 (yerel) ve 198.18.0.2:53 (tünel içi Split-DNS) NAT'a gönderilmez.
         if parsed.dst_ip == Ipv4Addr::new(198, 18, 0, 1)
             || parsed.dst_ip == Ipv4Addr::new(198, 18, 0, 2)
@@ -206,7 +232,7 @@ impl UdpNatBridge {
             flow.last_active = Instant::now();
             if flow
                 .socket
-                .send_to(&parsed.payload, flow.real_dst)
+                .send_to(parsed.payload, flow.real_dst)
                 .await
                 .is_ok()
             {
@@ -240,7 +266,7 @@ impl UdpNatBridge {
         let socket = Arc::new(sock);
         let real_dst = SocketAddr::new(IpAddr::V4(real_ip), parsed.dst_port);
 
-        if socket.send_to(&parsed.payload, real_dst).await.is_err() {
+        if socket.send_to(parsed.payload, real_dst).await.is_err() {
             return;
         }
         self.datagrams_relayed.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +354,77 @@ mod tests {
                 dst_port: 54321,
                 payload: payload.to_vec(),
             })
+        );
+    }
+
+    #[test]
+    fn b6_packet_path_allocation_profile_udp_parse_and_utun_framing() {
+        use std::hint::black_box;
+        const ITERS: usize = 100_000;
+        let payload = [0x42_u8; 1200];
+        let pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(198, 18, 0, 1),
+            50012,
+            Ipv4Addr::new(198, 18, 0, 42),
+            50000,
+            &payload,
+        );
+        assert!(pkt.is_some());
+        let Some(pkt) = pkt else { return };
+
+        // 1. Önce: çift owned parse_ipv4_udp (eski tunnel.rs + udp_bridge.rs yolu)
+        let t0 = Instant::now();
+        let mut old_bytes = 0usize;
+        for _ in 0..ITERS {
+            if let Some(p1) = parse_ipv4_udp(black_box(&pkt)) {
+                old_bytes = old_bytes.wrapping_add(p1.payload.len());
+            }
+            if let Some(p2) = parse_ipv4_udp(black_box(&pkt)) {
+                old_bytes = old_bytes.wrapping_add(p2.payload.len());
+            }
+        }
+        let old_udp_dur = t0.elapsed();
+
+        // 2. Sonra: tekil zero-copy parse_ipv4_udp_ref
+        let t1 = Instant::now();
+        let mut new_bytes = 0usize;
+        for _ in 0..ITERS {
+            if let Some(p) = parse_ipv4_udp_ref(black_box(&pkt)) {
+                new_bytes = new_bytes.wrapping_add(p.payload.len());
+            }
+        }
+        let new_udp_dur = t1.elapsed();
+
+        // 3. utun TX framing: heap Vec vs stack [u8; 2048]
+        let t2 = Instant::now();
+        let mut heap_sum = 0usize;
+        for _ in 0..ITERS {
+            let mut framed = Vec::with_capacity(4 + pkt.len());
+            framed.extend_from_slice(&[0, 0, 0, 2]);
+            framed.extend_from_slice(black_box(&pkt));
+            heap_sum = heap_sum.wrapping_add(framed.len());
+        }
+        let heap_frame_dur = t2.elapsed();
+
+        let t3 = Instant::now();
+        let mut stack_sum = 0usize;
+        for _ in 0..ITERS {
+            let mut framed = [0_u8; 2048];
+            let total = 4 + pkt.len();
+            framed[0..4].copy_from_slice(&[0, 0, 0, 2]);
+            framed[4..total].copy_from_slice(black_box(&pkt));
+            stack_sum = stack_sum.wrapping_add(black_box(&framed[..total]).len());
+        }
+        let stack_frame_dur = t3.elapsed();
+
+        assert_eq!(old_bytes, ITERS * payload.len() * 2);
+        assert_eq!(new_bytes, ITERS * payload.len());
+        assert_eq!(heap_sum, stack_sum);
+
+        eprintln!(
+            "[B6 measurement] {ITERS} pkts (1200B UDP): \
+             udp_parse old(2x owned)={old_udp_dur:?} -> new(1x zero-copy)={new_udp_dur:?} | \
+             utun_tx_frame old(heap Vec)={heap_frame_dur:?} -> new(stack [u8;2048])={stack_frame_dur:?}"
         );
     }
 }

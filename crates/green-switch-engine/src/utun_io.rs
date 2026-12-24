@@ -123,17 +123,20 @@ impl AsyncUtunIo {
     }
 
     /// Ham bir IPv4 paketini 4 baytlık macOS `AF_INET` başlığı ekleyerek `utun` arayüzüne yazar.
+    /// Stack tamponu kullanır: paket başına heap tahsisi (0 `malloc`) ve ek `unsafe` yoktur (B6).
     pub async fn write_ipv4_packet(&self, ipv4_packet: &[u8]) -> io::Result<()> {
         if ipv4_packet.is_empty() || ipv4_packet.len() + 4 > MAX_PACKET_SIZE {
             return Ok(());
         }
-        let mut framed = Vec::with_capacity(4 + ipv4_packet.len());
-        framed.extend_from_slice(&UTUN_IPV4_HEADER);
-        framed.extend_from_slice(ipv4_packet);
+        let total = 4 + ipv4_packet.len();
+        let mut framed = [0_u8; MAX_PACKET_SIZE];
+        framed[0..4].copy_from_slice(&UTUN_IPV4_HEADER);
+        framed[4..total].copy_from_slice(ipv4_packet);
+        let slice = &framed[..total];
 
         loop {
             let mut guard = self.inner.writable().await?;
-            match guard.try_io(|inner| write_fd_once(inner.get_ref().as_raw_fd(), &framed)) {
+            match guard.try_io(|inner| write_fd_once(inner.get_ref().as_raw_fd(), slice)) {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(err)) => return Err(err),
                 Err(_would_block) => continue,

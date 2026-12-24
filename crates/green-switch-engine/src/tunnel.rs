@@ -3,7 +3,7 @@ use crate::fake_ip::FakeIpTable;
 use crate::tcp_outbound::{
     DOWNLINK_BUDGET_BYTES, DownlinkEvent, OutboundTcpParams, run_outbound_tcp_bridge,
 };
-use crate::udp_bridge::{UdpNatBridge, build_ipv4_udp_packet, parse_ipv4_udp};
+use crate::udp_bridge::{UdpNatBridge, build_ipv4_udp_packet, parse_ipv4_udp_ref};
 use crate::utun_io::AsyncUtunIo;
 use green_switch_core::diagnostics::types::ClientHelloSplitMode;
 use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
@@ -266,6 +266,8 @@ pub async fn run_utun_tunnel(
     cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut rx_batch: Vec<Vec<u8>> = Vec::with_capacity(UTUN_RX_BATCH_SIZE);
+    let mut scratch_handles: Vec<SocketHandle> = Vec::with_capacity(64);
+    let mut scratch_to_remove: Vec<SocketHandle> = Vec::with_capacity(16);
 
     loop {
         let now = smol_now(started_at);
@@ -314,30 +316,36 @@ pub async fn run_utun_tunnel(
                             );
                             device.rx_queue.push_back(pkt);
                         }
-                        // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> NAT köprüsü
+                        // UDP: 198.18.0.2:53 -> tünel içi Split-DNS, diğer Fake-IP UDP -> sıfır-kopya NAT (B6)
                         17 => {
-                            if let Some(parsed) = parse_ipv4_udp(&pkt)
-                                && parsed.dst_ip == IN_TUNNEL_DNS_IP
-                                && parsed.dst_port == IN_TUNNEL_DNS_PORT
-                            {
-                                let ctx = Arc::clone(&dns_ctx);
-                                let reply_tx = udp_reply_tx.clone();
-                                tokio::spawn(async move {
-                                    if let Some(dns_reply) =
-                                        handle_dns_wire_packet(&parsed.payload, &ctx).await
-                                        && let Some(ip_reply) = build_ipv4_udp_packet(
-                                            parsed.dst_ip,
-                                            parsed.dst_port,
-                                            parsed.src_ip,
-                                            parsed.src_port,
-                                            &dns_reply,
-                                        )
-                                    {
-                                        let _ = reply_tx.send(ip_reply).await;
-                                    }
-                                });
-                            } else {
-                                udp_bridge.handle_uplink_packet(&pkt).await;
+                            if let Some(parsed) = parse_ipv4_udp_ref(&pkt) {
+                                if parsed.dst_ip == IN_TUNNEL_DNS_IP
+                                    && parsed.dst_port == IN_TUNNEL_DNS_PORT
+                                {
+                                    let dns_query = parsed.payload.to_vec();
+                                    let dst_ip = parsed.dst_ip;
+                                    let dst_port = parsed.dst_port;
+                                    let src_ip = parsed.src_ip;
+                                    let src_port = parsed.src_port;
+                                    let ctx = Arc::clone(&dns_ctx);
+                                    let reply_tx = udp_reply_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Some(dns_reply) =
+                                            handle_dns_wire_packet(&dns_query, &ctx).await
+                                            && let Some(ip_reply) = build_ipv4_udp_packet(
+                                                dst_ip,
+                                                dst_port,
+                                                src_ip,
+                                                src_port,
+                                                &dns_reply,
+                                            )
+                                        {
+                                            let _ = reply_tx.send(ip_reply).await;
+                                        }
+                                    });
+                                } else {
+                                    udp_bridge.handle_uplink_parsed(parsed).await;
+                                }
                             }
                         }
                         _ => {}
@@ -367,7 +375,14 @@ pub async fn run_utun_tunnel(
         // `smoltcp` durum makinesini çalıştır, soket <-> dış TCP pompasını çevir ve TX paketlerini `utun`'a yaz
         let poll_time = smol_now(started_at);
         iface.poll(poll_time, &mut device, &mut sockets);
-        pump_tcp_bridges(&mut sockets, &mut bridges, &mut tuple_index, &counters);
+        pump_tcp_bridges(
+            &mut sockets,
+            &mut bridges,
+            &mut tuple_index,
+            &counters,
+            &mut scratch_handles,
+            &mut scratch_to_remove,
+        );
         iface.poll(smol_now(started_at), &mut device, &mut sockets);
 
         while let Some(tx_pkt) = device.tx_queue.pop_front() {
@@ -538,11 +553,17 @@ fn pump_tcp_bridges(
     bridges: &mut HashMap<SocketHandle, ActiveTcpBridge>,
     tuple_index: &mut HashMap<TcpFourTuple, SocketHandle>,
     counters: &TunnelCounters,
+    scratch_handles: &mut Vec<SocketHandle>,
+    scratch_to_remove: &mut Vec<SocketHandle>,
 ) {
-    let mut to_remove = Vec::new();
-    let handles: Vec<SocketHandle> = bridges.keys().copied().collect();
+    if bridges.is_empty() {
+        return;
+    }
+    scratch_to_remove.clear();
+    scratch_handles.clear();
+    scratch_handles.extend(bridges.keys().copied());
 
-    for handle in handles {
+    for &handle in scratch_handles.iter() {
         let Some(bridge) = bridges.get_mut(&handle) else {
             continue;
         };
@@ -593,11 +614,11 @@ fn pump_tcp_bridges(
         }
 
         if sock.state() == TcpState::Closed {
-            to_remove.push(handle);
+            scratch_to_remove.push(handle);
         }
     }
 
-    for handle in to_remove {
+    for &handle in scratch_to_remove.iter() {
         if let Some(bridge) = bridges.remove(&handle) {
             tuple_index.remove(&bridge.tuple);
             bridge.task.abort();
