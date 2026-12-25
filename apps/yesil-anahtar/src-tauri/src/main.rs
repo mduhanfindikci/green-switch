@@ -74,6 +74,38 @@ struct SharedState {
     uninstall_post_exit_sweep_needed: bool,
 }
 
+impl SharedState {
+    /// Yardımcı servis beklenmedik biçimde kapandığında (`kill -9` / çökme) UI durumunu
+    /// dürüstçe günceller: aktif kapıyı temizler, anahtarı kapatır ve kullanıcıya ağın
+    /// çekirdek tarafından otomatik ilk haline döndürüldüğünü bildirir.
+    fn mark_helper_lost(&mut self) -> bool {
+        let was_active = self.active_door_id.is_some();
+        let was_connected = self.helper_connected;
+        if !was_active && !was_connected {
+            return false;
+        }
+        self.helper_connected = false;
+        self.active_door_id = None;
+        self.lease_status = None;
+        self.stats = None;
+        self.busy_message = None;
+        if was_active {
+            for d in &mut self.preferences.doors {
+                d.enabled = false;
+            }
+            self.visual_state = TrayVisualState::Red;
+            self.last_error = Some(if self.preferences.language == "en" {
+                "The network helper stopped unexpectedly — your network settings were restored automatically. Click Turn On to resume.".to_string()
+            } else {
+                "Ağ yardımcısı beklenmedik şekilde kapandı — ağ ayarlarınız otomatik olarak ilk haline döndü. Devam etmek için tekrar Aç'a tıklayın.".to_string()
+            });
+        } else if self.visual_state != TrayVisualState::Red {
+            self.visual_state = TrayVisualState::Gray;
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Synchronous mutex (`!Send` guard) guarantees at compile time that no lock
@@ -468,6 +500,11 @@ async fn reconcile_engine_locked(
                     TrayVisualState::Gray
                 };
             }
+        } else {
+            let mut guard = state.lock_state();
+            if guard.mark_helper_lost() {
+                let _ = save_preferences(&guard.preferences);
+            }
         }
         return emit_state_update(app, state).await;
     }
@@ -476,6 +513,12 @@ async fn reconcile_engine_locked(
         Some(door_id) => {
             // In background polling (no prompt allowed), check helper silently before touching UI state.
             if !allow_elevation_prompt && !state.helper.ping().await {
+                {
+                    let mut guard = state.lock_state();
+                    if guard.mark_helper_lost() {
+                        let _ = save_preferences(&guard.preferences);
+                    }
+                }
                 return emit_state_update(app, state).await;
             }
 
@@ -664,6 +707,11 @@ async fn get_ui_state(
             } else {
                 TrayVisualState::Gray
             };
+        }
+    } else {
+        let mut guard = state.lock_state();
+        if guard.mark_helper_lost() {
+            let _ = save_preferences(&guard.preferences);
         }
     }
     Ok(emit_state_update(&app, &state).await)
@@ -1319,5 +1367,43 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn helper_crash_resets_active_door_to_red_and_disables_switch() {
+        let state = AppState::new();
+        {
+            let mut guard = state.lock_state();
+            guard.helper_connected = true;
+            guard.active_door_id = Some("discord".to_string());
+            guard.visual_state = TrayVisualState::Green;
+            if let Some(d) = guard.preferences.doors.first_mut() {
+                d.enabled = true;
+            }
+            assert!(guard.mark_helper_lost());
+        }
+
+        let snap = state.build_ui_snapshot(false).await;
+        assert_eq!(snap.visual_state, TrayVisualState::Red);
+        assert!(
+            !snap.master_enabled,
+            "master switch must turn OFF after helper crash/kill"
+        );
+        assert_eq!(snap.active_door_id, None);
+        assert!(!snap.helper_connected);
+        assert!(snap.doors.iter().all(|d| !d.enabled));
+        assert!(snap.last_error.is_some());
+
+        // Boşta (kapı aktif değilken) helper kapanırsa kırmızı hata göstermek yerine gri kalmalı
+        {
+            let mut guard = state.lock_state();
+            guard.visual_state = TrayVisualState::Gray;
+            guard.last_error = None;
+            guard.helper_connected = true;
+            guard.active_door_id = None;
+            assert!(guard.mark_helper_lost());
+            assert_eq!(guard.visual_state, TrayVisualState::Gray);
+            assert!(guard.last_error.is_none());
+        }
     }
 }
