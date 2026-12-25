@@ -621,13 +621,9 @@ fn build_dns_a_query_wire(domain: &str) -> Result<(u16, Vec<u8>), CoreError> {
         .map_err(|err| CoreError::EntropyUnavailable(err.to_string()))?;
     let query_id = u16::from_be_bytes(id_bytes);
 
-    let mut message = Message::new();
-    message
-        .set_id(query_id)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true)
-        .add_query(Query::query(name, RecordType::A));
+    let mut message = Message::new(query_id, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(Query::query(name, RecordType::A));
 
     let wire = message
         .to_bytes()
@@ -644,7 +640,7 @@ fn parse_dns_wire_into_result(
     match Message::from_bytes(wire) {
         Ok(msg) => {
             if let Some(want_id) = expected_query_id
-                && msg.id() != want_id
+                && msg.id != want_id
             {
                 return SingleDnsQueryResult {
                     resolver_label,
@@ -654,14 +650,14 @@ fn parse_dns_wire_into_result(
                     rtt_ms: Some(rtt_ms),
                     error: Some(format!(
                         "DNS işlem kimliği (TXID) uyuşmadı: beklenen={want_id:#06x}, gelen={:#06x}",
-                        msg.id()
+                        msg.id
                     )),
                 };
             }
-            let rcode = msg.response_code();
+            let rcode = msg.response_code;
             let mut ipv4s = Vec::new();
-            for answer in msg.answers() {
-                if let Some(RData::A(a)) = answer.data() {
+            for answer in &msg.answers {
+                if let RData::A(a) = &answer.data {
                     let ip = Ipv4Addr::from(*a);
                     if !ipv4s.contains(&ip) {
                         ipv4s.push(ip);
@@ -823,16 +819,14 @@ mod tests {
         use hickory_proto::rr::Record;
         use hickory_proto::rr::rdata::A;
 
-        let mut resp = Message::new();
+        let mut resp = Message::response(0x1234, OpCode::Query);
         let name = Name::from_ascii("discord.com.").unwrap_or_else(|_| Name::root());
-        resp.set_id(0x1234)
-            .set_message_type(MessageType::Response)
-            .set_response_code(hickory_proto::op::ResponseCode::NoError)
-            .add_answer(Record::from_rdata(
-                name,
-                60,
-                RData::A(A(Ipv4Addr::new(162, 159, 138, 232))),
-            ));
+        resp.metadata.response_code = hickory_proto::op::ResponseCode::NoError;
+        resp.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::A(A(Ipv4Addr::new(162, 159, 138, 232))),
+        ));
         let wire = resp.to_bytes().unwrap_or_default();
 
         let bad = parse_dns_wire_into_result("test".to_string(), &wire, Some(0x9999), 5);

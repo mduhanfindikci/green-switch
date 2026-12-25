@@ -10,7 +10,7 @@ This inventory is verified directly against `Cargo.lock` and `cargo metadata --o
 | `core-foundation` | `0.10.1` | Safe macOS CoreFoundation wrappers (`CFString`, `CFArray`, `CFDictionary`, `CFRunLoop`) | `MIT OR Apache-2.0` |
 | `core-foundation-sys` | `0.8.7` | macOS CoreFoundation C-ABI declarations | `MIT OR Apache-2.0` |
 | `getrandom` | `0.2.17` | Cryptographic randomness for DNS query IDs and STUN Transaction IDs | `MIT OR Apache-2.0` |
-| `hickory-proto` | `0.24.4` | Pure-Rust RFC 1035 DNS wire encoding and decoding | `MIT OR Apache-2.0` |
+| `hickory-proto` | `0.26.4` | Pure-Rust RFC 1035 DNS wire encoding and decoding | `MIT OR Apache-2.0` |
 | `libc` | `0.2.192` | Darwin `PF_SYSTEM` / `utun` kernel socket constants | `MIT OR Apache-2.0` |
 | `ring` | `0.17.14` | TLS cryptography and atomic backup SHA-256 integrity hashing | `Apache-2.0 AND ISC` |
 | `rustls` | `0.23.49` | Pure-Rust TLS 1.2/1.3 client and certificate verification | `Apache-2.0 OR ISC OR MIT` |
@@ -26,7 +26,7 @@ This inventory is verified directly against `Cargo.lock` and `cargo metadata --o
 
 ## Transitive Dependency Summary (`aarch64-apple-darwin`)
 
-All **287** third-party crates compiled for Apple Silicon macOS (including `wry 0.58.2`, `tao 0.38.0`, `tray-icon 0.27.0`, `muda 0.22.3`) use permissive open-source licenses (`0` copyleft, `0` proprietary, `0` unknown licenses, `0` npm packages).
+All **274** third-party crates compiled for Apple Silicon macOS (including `wry 0.58.2`, `tao 0.38.0`, `tray-icon 0.27.0`, `muda 0.22.3`) use permissive open-source licenses (`0` copyleft, `0` proprietary, `0` unknown licenses, `0` npm packages).
 
 Verify locally at any time:
 

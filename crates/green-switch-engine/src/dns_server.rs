@@ -1,7 +1,7 @@
 use crate::error::EngineError;
 use crate::fake_ip::{FakeIpEntry, FakeIpLookup, FakeIpTable, normalize_domain};
 use green_switch_core::diagnostics::dns::{filter_public_ipv4, query_doh_ipv4_direct};
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -444,24 +444,21 @@ pub async fn handle_dns_wire_packet(
     ctx: &LocalSplitDnsContext,
 ) -> Option<Vec<u8>> {
     let req = Message::from_bytes(raw_query).ok()?;
-    let query = req.queries().first()?.clone();
+    let query = req.queries.first()?.clone();
     let qname_raw = query.name().to_ascii();
     let qname = normalize_domain(&qname_raw);
     let qtype = query.query_type();
     let qclass = u16::from(query.query_class());
 
-    let mut resp = Message::new();
-    resp.set_id(req.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(req.op_code())
-        .set_recursion_desired(req.recursion_desired())
-        .set_recursion_available(true)
-        .add_query(query.clone());
+    let mut resp = Message::response(req.id, req.op_code);
+    resp.metadata.recursion_desired = req.recursion_desired;
+    resp.metadata.recursion_available = true;
+    resp.add_query(query.clone());
 
     // Katı savunma: Aktif kapı alan adları dışındaki hiçbir sorguyu asla çözme!
     if !FakeIpTable::is_domain_allowed(&qname, &ctx.allowed_domains) {
         ctx.queries_refused.fetch_add(1, Ordering::Relaxed);
-        resp.set_response_code(ResponseCode::Refused);
+        resp.metadata.response_code = ResponseCode::Refused;
         return resp.to_bytes().ok();
     }
 
@@ -474,12 +471,12 @@ pub async fn handle_dns_wire_packet(
         qtype,
         RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB
     ) {
-        resp.set_response_code(ResponseCode::NoError);
+        resp.metadata.response_code = ResponseCode::NoError;
         return resp.to_bytes().ok();
     }
 
     if qtype != RecordType::A {
-        resp.set_response_code(ResponseCode::NoError);
+        resp.metadata.response_code = ResponseCode::NoError;
         return resp.to_bytes().ok();
     }
 
@@ -501,11 +498,11 @@ pub async fn handle_dns_wire_packet(
                 .resolve_coalesced(flight_key, Some(&ctx.fake_ip_table))
                 .await
             else {
-                resp.set_response_code(ResponseCode::ServFail);
+                resp.metadata.response_code = ResponseCode::ServFail;
                 return resp.to_bytes().ok();
             };
             let Some(assigned) = ctx.fake_ip_table.assign_or_update(&qname, ips) else {
-                resp.set_response_code(ResponseCode::ServFail);
+                resp.metadata.response_code = ResponseCode::ServFail;
                 return resp.to_bytes().ok();
             };
             assigned
@@ -517,8 +514,8 @@ pub async fn handle_dns_wire_packet(
         CLIENT_FAKE_IP_TTL_SECS,
         RData::A(A(entry.fake_ip)),
     );
-    resp.set_response_code(ResponseCode::NoError)
-        .add_answer(record);
+    resp.metadata.response_code = ResponseCode::NoError;
+    resp.add_answer(record);
 
     resp.to_bytes().ok()
 }
@@ -526,18 +523,15 @@ pub async fn handle_dns_wire_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::{OpCode, Query};
+    use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::Name;
     use std::sync::atomic::AtomicUsize;
 
     fn make_query(domain: &str, rtype: RecordType) -> Vec<u8> {
-        let mut msg = Message::new();
+        let mut msg = Message::new(0x4242, MessageType::Query, OpCode::Query);
         let name = Name::from_ascii(format!("{domain}.")).unwrap_or_else(|_| Name::root());
-        msg.set_id(0x4242)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true)
-            .add_query(Query::query(name, rtype));
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(name, rtype));
         msg.to_bytes().unwrap_or_default()
     }
 
@@ -576,7 +570,7 @@ mod tests {
         if let Some(bytes) = bank_resp_bytes {
             let msg = Message::from_bytes(&bytes);
             assert_eq!(
-                msg.ok().map(|m| m.response_code()),
+                msg.ok().map(|m| m.response_code),
                 Some(ResponseCode::Refused)
             );
         }
@@ -588,8 +582,8 @@ mod tests {
         if let Some(bytes) = aaaa_bytes
             && let Ok(msg) = Message::from_bytes(&bytes)
         {
-            assert_eq!(msg.response_code(), ResponseCode::NoError);
-            assert!(msg.answers().is_empty());
+            assert_eq!(msg.response_code, ResponseCode::NoError);
+            assert!(msg.answers.is_empty());
         }
 
         // 3. Discord HTTPS (Type 65) -> NOERROR + 0 kayıt
@@ -599,8 +593,8 @@ mod tests {
         if let Some(bytes) = https_bytes
             && let Ok(msg) = Message::from_bytes(&bytes)
         {
-            assert_eq!(msg.response_code(), ResponseCode::NoError);
-            assert!(msg.answers().is_empty());
+            assert_eq!(msg.response_code, ResponseCode::NoError);
+            assert!(msg.answers.is_empty());
         }
 
         // 4. Önbellekli Discord A -> 198.18.0.16 Fake-IP (TTL=5)
@@ -610,9 +604,9 @@ mod tests {
         if let Some(bytes) = a_bytes
             && let Ok(msg) = Message::from_bytes(&bytes)
         {
-            assert_eq!(msg.response_code(), ResponseCode::NoError);
-            assert_eq!(msg.answers().len(), 1);
-            assert_eq!(msg.answers()[0].ttl(), CLIENT_FAKE_IP_TTL_SECS);
+            assert_eq!(msg.response_code, ResponseCode::NoError);
+            assert_eq!(msg.answers.len(), 1);
+            assert_eq!(msg.answers[0].ttl, CLIENT_FAKE_IP_TTL_SECS);
         }
     }
 
@@ -781,7 +775,7 @@ mod tests {
             && let Ok(msg) = Message::from_bytes(&bytes)
         {
             assert_eq!(
-                msg.response_code(),
+                msg.response_code,
                 ResponseCode::ServFail,
                 "after max-stale expires and DoH fails, server must return SERVFAIL"
             );
@@ -819,11 +813,11 @@ mod tests {
             && let Ok(msg) = Message::from_bytes(&bytes)
         {
             assert_eq!(
-                msg.response_code(),
+                msg.response_code,
                 ResponseCode::ServFail,
                 "non-public/self-loop upstream IPs must fail closed with SERVFAIL"
             );
-            assert!(msg.answers().is_empty());
+            assert!(msg.answers.is_empty());
         }
         assert!(table.is_empty());
     }
