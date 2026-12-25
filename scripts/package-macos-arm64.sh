@@ -34,10 +34,10 @@ fi
 
 echo "==> [1/6] Running strict rustfmt & Clippy security gate..."
 cargo fmt -- --check
-cargo clippy "${CARGO_FLAGS[@]}" --all-targets -- -D warnings
+cargo clippy ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --all-targets -- -D warnings
 
 echo "==> [2/6] Building Apple Silicon (${TARGET}) Release binaries (v${VERSION})..."
-cargo build "${CARGO_FLAGS[@]}" --release --target "$TARGET" \
+cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --release --target "$TARGET" \
   -p green-switch-app \
   -p green-switch-helper \
   -p green-switch-diag \
