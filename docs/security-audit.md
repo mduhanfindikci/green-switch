@@ -60,7 +60,7 @@ This document summarizes how Green Switch enforces its security and privacy inva
   3. `crates/green-switch-netguard/src/darwin_power.rs`
   4. `crates/green-switch-netguard/src/safe_fs.rs` (POSIX `openat`/`fstatat`/`unlinkat`/`fdopendir`/`readdir` with `O_NOFOLLOW`)
   5. `crates/green-switch-engine/src/utun_io.rs`
-- **`[kısmen]`** SPDX licenses are documented in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) (`[kodla doğrulandı]` via offline `cargo metadata`); `cargo audit` vulnerability scanning runs in CI (`[doğrulanmadı]` locally because `cargo-audit` is not installed on the build host).
+- **`[testle doğrulandı]`** SPDX licenses are documented in [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) (`274` macOS arm64 third-party crates, `0` copyleft/proprietary); `cargo audit` passed with **0 vulnerabilities** in GitHub Actions CI (`#51702417667`, after upgrading `hickory-proto` `0.24.4 → 0.26.4`).
 
 ### Independent Verification Commands
 
